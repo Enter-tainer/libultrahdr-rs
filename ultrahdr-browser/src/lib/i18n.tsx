@@ -21,7 +21,6 @@ const translations: TranslationDict = {
     inputB: "Input JPEG B",
     previewA: "Preview A",
     previewB: "Preview B",
-    baseQuality: "Base quality",
     gainmapQuality: "Gainmap quality",
     scale: "Scale",
     targetPeak: "Target peak (nits)",
@@ -34,7 +33,6 @@ const translations: TranslationDict = {
     inputPair: "Input JPEGs (choose two)",
     tooltipInputPair:
       "Upload the two HDR/SDR JPEGs together; ordering is auto-detected.",
-    tooltipBaseQuality: "JPEG quality (1-100) for the base SDR layer.",
     tooltipGainmapQuality: "JPEG quality (1-100) for the gain map.",
     tooltipScale:
       "Gain map resolution scale (integer). 1 = same size; 2 = half res; 4 = quarter res.",
@@ -90,7 +88,6 @@ const translations: TranslationDict = {
     inputB: "输入 JPEG B",
     previewA: "预览 A",
     previewB: "预览 B",
-    baseQuality: "基础质量",
     gainmapQuality: "增益图质量",
     scale: "缩放",
     targetPeak: "目标峰值（尼特）",
@@ -100,7 +97,6 @@ const translations: TranslationDict = {
     tooltipInputB: "上传第二张 HDR/SDR JPEG，顺序自动判断。",
     inputPair: "输入 JPEG（选择两张）",
     tooltipInputPair: "同时上传两张 HDR/SDR JPEG，顺序自动判断。",
-    tooltipBaseQuality: "基础 SDR 层的 JPEG 质量 (1-100)。",
     tooltipGainmapQuality: "增益图的 JPEG 质量 (1-100)。",
     tooltipScale:
       "增益图分辨率缩放（整数）。1 表示与基底相同，2 表示长宽各减半，4 表示再减半。",
@@ -152,7 +148,6 @@ const translations: TranslationDict = {
     inputB: "輸入 JPEG B",
     previewA: "預覽 A",
     previewB: "預覽 B",
-    baseQuality: "基礎品質",
     gainmapQuality: "增益圖品質",
     scale: "縮放",
     targetPeak: "目標峰值（尼特）",
@@ -162,7 +157,6 @@ const translations: TranslationDict = {
     tooltipInputB: "上傳第二張 HDR/SDR JPEG，順序自動判斷。",
     inputPair: "輸入 JPEG（選兩張）",
     tooltipInputPair: "同時上傳兩張 HDR/SDR JPEG，順序自動判斷。",
-    tooltipBaseQuality: "基礎 SDR 層的 JPEG 品質 (1-100)。",
     tooltipGainmapQuality: "增益圖的 JPEG 品質 (1-100)。",
     tooltipScale:
       "增益圖解析度縮放（整數）。1 表示與基底相同，2 表示長寬各減半，4 再減半。",
@@ -216,7 +210,6 @@ const translations: TranslationDict = {
     inputB: "入力 JPEG B",
     previewA: "プレビュー A",
     previewB: "プレビュー B",
-    baseQuality: "ベース品質",
     gainmapQuality: "ゲインマップ品質",
     scale: "スケール",
     targetPeak: "目標ピーク（ニット）",
@@ -228,7 +221,6 @@ const translations: TranslationDict = {
     inputPair: "入力 JPEG（2 枚）",
     tooltipInputPair:
       "HDR/SDR の 2 枚をまとめてアップロード。順序は自動判定します。",
-    tooltipBaseQuality: "ベース SDR レイヤーの JPEG 品質 (1-100)。",
     tooltipGainmapQuality: "ゲインマップの JPEG 品質 (1-100)。",
     tooltipScale:
       "ゲインマップの解像度スケール（整数）。1 で同じ、2 で縦横半分、4 でさらに半分。",
@@ -285,7 +277,6 @@ const translations: TranslationDict = {
     inputB: "입력 JPEG B",
     previewA: "미리보기 A",
     previewB: "미리보기 B",
-    baseQuality: "베이스 품질",
     gainmapQuality: "게인맵 품질",
     scale: "스케일",
     targetPeak: "목표 피크 (니트)",
@@ -296,7 +287,6 @@ const translations: TranslationDict = {
     inputPair: "입력 JPEG (2개 선택)",
     tooltipInputPair:
       "HDR/SDR JPEG 두 장을 한 번에 업로드하세요. 순서는 자동 판단합니다.",
-    tooltipBaseQuality: "베이스 SDR 레이어의 JPEG 품질 (1-100).",
     tooltipGainmapQuality: "게인맵 JPEG 품질 (1-100).",
     tooltipScale:
       "게인맵 해상도 배율(정수). 1은 동일, 2는 가로세로 절반, 4는 그보다 더 절반.",

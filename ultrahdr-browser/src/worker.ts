@@ -9,6 +9,7 @@ import {
 import type { WorkerRequest, WorkerStatus } from "./types/worker";
 
 const rootDir = new Directory(new Map());
+let wasmModulePromise: Promise<WebAssembly.Module> | null = null;
 
 function resetFs() {
   rootDir.contents = new Map();
@@ -24,8 +25,47 @@ function readFile(path: string): Uint8Array | null {
   return entry.data as Uint8Array;
 }
 
-function emit(msg: WorkerStatus) {
-  postMessage(msg);
+const workerSelf = self as unknown as {
+  location?: Location;
+  postMessage: (message: WorkerStatus, transfer?: Transferable[]) => void;
+};
+
+function emit(msg: WorkerStatus, transfer?: Transferable[]) {
+  if (transfer && transfer.length > 0) {
+    workerSelf.postMessage(msg, transfer);
+  } else {
+    workerSelf.postMessage(msg);
+  }
+}
+
+function loadWasmModule(): Promise<WebAssembly.Module> {
+  if (!wasmModulePromise) {
+    emit({ type: "status", payload: "Fetching wasm…" });
+    const baseOrigin = workerSelf.location?.origin || "http://localhost";
+    const wasmUrl = new URL(
+      `${import.meta.env.BASE_URL || "/"}ultrahdr-bake.wasm`,
+      baseOrigin,
+    ).toString();
+    wasmModulePromise = (async () => {
+      const response = await fetch(wasmUrl);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch wasm: HTTP ${response.status}`);
+      }
+      if (typeof WebAssembly.compileStreaming === "function") {
+        try {
+          return await WebAssembly.compileStreaming(response.clone());
+        } catch {
+          // Fall back when the server does not serve application/wasm MIME type.
+        }
+      }
+      const bytes = await response.arrayBuffer();
+      return WebAssembly.compile(bytes);
+    })().catch((err) => {
+      wasmModulePromise = null;
+      throw err;
+    });
+  }
+  return wasmModulePromise;
 }
 
 const SAFE_BAKE_NAMES = ["input1.jpg", "input2.jpg"];
@@ -46,8 +86,6 @@ async function runBake(req: Extract<WorkerRequest, { type: "bake" }>) {
     "ultrahdr-bake.wasm",
     "--out",
     req.opts.outName,
-    "--base-q",
-    req.opts.baseQ.toString(),
     "--gm-q",
     req.opts.gainmapQ.toString(),
     "--scale",
@@ -84,63 +122,68 @@ async function runMotion(req: Extract<WorkerRequest, { type: "motion" }>) {
 }
 
 async function runCli(args: string[], outName: string) {
-  const fds = [
-    new OpenFile(new File(new Uint8Array())),
-    ConsoleStdout.lineBuffered((line) =>
-      emit({ type: "stdout", payload: line }),
-    ),
-    ConsoleStdout.lineBuffered((line) =>
-      emit({ type: "stderr", payload: line }),
-    ),
-    new PreopenDirectory("", rootDir.contents),
-  ];
-  const wasi = new WASI(args, [], fds, {});
+  try {
+    const fds = [
+      new OpenFile(new File(new Uint8Array())),
+      ConsoleStdout.lineBuffered((line) =>
+        emit({ type: "stdout", payload: line }),
+      ),
+      ConsoleStdout.lineBuffered((line) =>
+        emit({ type: "stderr", payload: line }),
+      ),
+      new PreopenDirectory("", rootDir.contents),
+    ];
+    const wasi = new WASI(args, [], fds, {});
 
-  emit({ type: "status", payload: "Fetching wasm…" });
-  const baseOrigin =
-    (self as unknown as { location?: Location }).location?.origin ||
-    "http://localhost";
-  const wasmUrl = new URL(
-    `${import.meta.env.BASE_URL || "/"}ultrahdr-bake.wasm`,
-    baseOrigin,
-  ).toString();
-  const wasmBytes = await fetch(wasmUrl).then((r) => r.arrayBuffer());
+    const wasmModule = await loadWasmModule();
 
-  emit({ type: "status", payload: "Running ultrahdr-bake…" });
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {
-    wasi_snapshot_preview1: wasi.wasiImport,
-    env: {
-      setjmp: () => 0,
-      longjmp: () => {
-        throw new Error("longjmp called");
+    emit({ type: "status", payload: "Running ultrahdr-bake…" });
+    const instance = await WebAssembly.instantiate(wasmModule, {
+      wasi_snapshot_preview1: wasi.wasiImport,
+      env: {
+        setjmp: () => 0,
+        longjmp: () => {
+          throw new Error("longjmp called");
+        },
+        // Kept as harmless no-ops: libheif's plugin registry used to import them, and a
+        // "nothing loaded" answer is the safe reply for any future dynamic loader.
+        dlopen: () => 0,
+        dlsym: () => 0,
+        dlclose: () => 0,
+        dlerror: () => 0,
       },
-      // Kept as harmless no-ops: libheif's plugin registry used to import them, and a
-      // "nothing loaded" answer is the safe reply for any future dynamic loader.
-      dlopen: () => 0,
-      dlsym: () => 0,
-      dlclose: () => 0,
-      dlerror: () => 0,
-    },
-  });
-  wasi.start(
-    instance as unknown as {
-      exports: { memory: WebAssembly.Memory; _start: () => unknown };
-    },
-  );
+    });
+    const exitCode = wasi.start(
+      instance as unknown as {
+        exports: { memory: WebAssembly.Memory; _start: () => unknown };
+      },
+    );
+    if (exitCode !== 0) {
+      throw new Error(`ultrahdr-bake exited with code ${exitCode}`);
+    }
 
-  const outBytes = readFile(outName);
-  if (!outBytes) {
-    throw new Error("Output file missing");
+    const outBytes = readFile(outName);
+    if (!outBytes) {
+      throw new Error("Output file missing");
+    }
+    const outBuffer =
+      outBytes.byteOffset === 0 &&
+      outBytes.byteLength === outBytes.buffer.byteLength
+        ? (outBytes.buffer as ArrayBuffer)
+        : outBytes.slice().buffer;
+    emit(
+      {
+        type: "done",
+        payload: {
+          fileName: outName,
+          buffer: outBuffer,
+        },
+      },
+      [outBuffer],
+    );
+  } finally {
+    resetFs();
   }
-  const outCopy = new Uint8Array(outBytes.byteLength);
-  outCopy.set(outBytes);
-  emit({
-    type: "done",
-    payload: {
-      fileName: outName,
-      buffer: outCopy.buffer,
-    },
-  });
 }
 
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {

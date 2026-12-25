@@ -58,14 +58,6 @@ pub struct BakeArgs {
     )]
     pub out: Option<PathBuf>,
 
-    /// JPEG quality for the SDR base image (1-100)
-    #[arg(
-        long = "base-q",
-        default_value_t = 95,
-        value_parser = clap::value_parser!(u8).range(1..=100)
-    )]
-    pub base_quality: u8,
-
     /// JPEG quality for the gain map (1-100)
     #[arg(
         long = "gm-q",

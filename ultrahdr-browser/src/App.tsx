@@ -112,9 +112,8 @@ export default function App() {
   }>({});
 
   const [bakeInputs, setBakeInputs] = React.useState({
-    baseQ: 95,
-    gainmapQ: 100,
-    scale: 1,
+    gainmapQ: 90,
+    scale: 2,
     multichannel: true,
     targetPeak: "",
   });
@@ -178,7 +177,10 @@ export default function App() {
       } else if (type === "done") {
         const blob = new Blob([payload.buffer], { type: "image/jpeg" });
         const url = URL.createObjectURL(blob);
-        setOutputUrl(url);
+        setOutputUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return url;
+        });
         setOutputName(payload.fileName);
         setStatus({ key: "statusDone" });
         setLog((prev) => [...prev, t("wroteFile", { file: payload.fileName })]);
@@ -221,7 +223,10 @@ export default function App() {
       setLog((prev) => [...prev, t("statusNeedTwoJpegs")]);
       return;
     }
-    setOutputUrl(null);
+    setOutputUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
     setLog([]);
     setStatus({ key: "statusPreparing" });
     const selected = bakeFiles.slice(0, 2);
@@ -237,7 +242,6 @@ export default function App() {
         files,
         opts: {
           outName,
-          baseQ: bakeInputs.baseQ,
           gainmapQ: bakeInputs.gainmapQ,
           scale: bakeInputs.scale,
           multichannel: bakeInputs.multichannel,
@@ -256,7 +260,10 @@ export default function App() {
       setLog((prev) => [...prev, t("statusNeedPhotoVideo")]);
       return;
     }
-    setOutputUrl(null);
+    setOutputUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
     setLog([]);
     setStatus({ key: "statusPreparing" });
     const selected = motionFiles.slice(0, 2);
@@ -386,23 +393,6 @@ export default function App() {
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <Label title={t("tooltipBaseQuality")}>
-                      {t("baseQuality")}
-                    </Label>
-                    <Input
-                      type="number"
-                      min={1}
-                      max={100}
-                      value={bakeInputs.baseQ}
-                      onChange={(e) =>
-                        setBakeInputs((s) => ({
-                          ...s,
-                          baseQ: Number(e.target.value || 95),
-                        }))
-                      }
-                    />
-                  </div>
-                  <div>
                     <Label title={t("tooltipGainmapQuality")}>
                       {t("gainmapQuality")}
                     </Label>
@@ -414,7 +404,7 @@ export default function App() {
                       onChange={(e) =>
                         setBakeInputs((s) => ({
                           ...s,
-                          gainmapQ: Number(e.target.value || 100),
+                          gainmapQ: Number(e.target.value || 90),
                         }))
                       }
                     />
@@ -429,7 +419,7 @@ export default function App() {
                       onChange={(e) =>
                         setBakeInputs((s) => ({
                           ...s,
-                          scale: Number(e.target.value || 1),
+                          scale: Number(e.target.value || 2),
                         }))
                       }
                     />

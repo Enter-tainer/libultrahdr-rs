@@ -70,7 +70,6 @@ pub fn run_encoding(
         &CompressedImage::with_aspects(sdr_bytes.as_slice(), sdr_aspects),
     )?;
 
-    enc.set_quality(ImageLabel::Base, args.base_quality)?;
     enc.set_quality(ImageLabel::GainMap, args.gainmap_quality)?;
     enc.set_gainmap_scale_factor(args.gainmap_scale)?;
     enc.set_multi_channel_gainmap(args.multichannel_gainmap)?;

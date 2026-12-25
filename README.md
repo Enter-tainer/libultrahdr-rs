@@ -36,7 +36,7 @@ target/release/ultrahdr-bake \
   --hdr hdr_gainmap.jpg \
   --sdr base_sdr.jpg \
   --out ultrahdr_out.jpg \
-  --base-q 95 --gm-q 100
+  --gm-q 100
 
 # Or let the tool auto-detect which JPEG is HDR vs SDR
 target/release/ultrahdr-bake photo1.jpg photo2.jpg

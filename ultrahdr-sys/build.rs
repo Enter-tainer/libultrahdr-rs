@@ -255,15 +255,18 @@ fn main() {
     let mut cfg = cmake::Config::new(&src_dir);
     cfg.profile("Release");
 
-    // Shrink the wasm by size-optimizing + LTO the C++ side (libjpeg-turbo and
-    // libultrahdr). The wasm link already uses `--gc-sections` to drop unreached
-    // C++, but -Oz keeps the reachable code compact and -flto lets rust-lld run
-    // cross-function optimisations over the archived bitcode at the final link.
-    // We must also override the Release-profile flags: the default `-O3` would
-    // otherwise come last and silently win over `-Oz` (last `-O` flag wins).
+    // Optimize the wasm C/C++ side (libjpeg-turbo and libultrahdr) with -O3,
+    // -msimd128 (supported by all modern browsers), and -flto so rust-lld can
+    // run cross-function optimizations and GC unreachable code at link time.
+    // Measured vs -Oz -flto: ~15% faster bake at ~+58 KB gzipped wasm size
+    // (-O3 alone without -msimd128 was actually slightly slower than -Oz).
+    // Override CMAKE_*_FLAGS_RELEASE so CMake's default Release flags do not
+    // replace these settings.
     if is_wasm {
-        cfg.cflag("-Oz");
-        cfg.cxxflag("-Oz");
+        cfg.cflag("-O3");
+        cfg.cxxflag("-O3");
+        cfg.cflag("-msimd128");
+        cfg.cxxflag("-msimd128");
         cfg.cflag("-flto");
         cfg.cxxflag("-flto");
         // wasi-sdk >= 22 defaults C++ to wasm exception handling, which emits the `exnref` and
@@ -271,10 +274,10 @@ fn main() {
         // the web demo does not model). libultrahdr never throws, so build the C++ side without
         // exceptions and link the matching `noeh` libc++ instead; see the link section below.
         cfg.cxxflag("-fno-exceptions");
-        cfg.define("CMAKE_C_FLAGS_RELEASE", "-Oz -flto -DNDEBUG");
+        cfg.define("CMAKE_C_FLAGS_RELEASE", "-O3 -msimd128 -flto -DNDEBUG");
         cfg.define(
             "CMAKE_CXX_FLAGS_RELEASE",
-            "-Oz -flto -fno-exceptions -DNDEBUG",
+            "-O3 -msimd128 -flto -fno-exceptions -DNDEBUG",
         );
     }
     if let Some((toolchain, prefix)) = &wasi {

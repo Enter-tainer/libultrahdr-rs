@@ -15,7 +15,6 @@ export type BakeRequest = {
   files: InFile[];
   opts: {
     outName: string;
-    baseQ: number;
     gainmapQ: number;
     scale: number;
     multichannel: boolean;
