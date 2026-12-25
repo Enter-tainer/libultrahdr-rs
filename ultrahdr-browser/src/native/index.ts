@@ -1,5 +1,8 @@
 export {
   bakeUltraHdrNative,
+  prepareBakeNative,
+  clearBakeCacheNative,
+  hasCachedPairNative,
   NativeBakeUnsupportedError,
   type NativeBakeOptions,
 } from "./webglBake";

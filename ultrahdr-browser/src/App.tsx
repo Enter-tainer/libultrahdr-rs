@@ -245,6 +245,9 @@ export default function App() {
 
   const bakeFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const motionFileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const preparedPairKeyRef = React.useRef<string | null>(null);
+  const bakeScaleRef = React.useRef<number>(bakeInputs.scale);
+  bakeScaleRef.current = bakeInputs.scale;
 
   const activeRunRef = React.useRef<{
     mode: Mode;
@@ -477,9 +480,52 @@ export default function App() {
     });
   };
 
+  const bakePairKey = React.useMemo(
+    () =>
+      bakeItems.length === 2 ? `${bakeItems[0].id}|${bakeItems[1].id}` : null,
+    [bakeItems],
+  );
+
+  // Silently pre-decode the selected HDR+SDR pair in the background worker so clicking
+  // Bake (or tweaking Q / scale / multichannel) runs with ~0 ms decode latency.
+  React.useEffect(() => {
+    if (!bakePairKey || bakeAnalysis.warning) {
+      if (preparedPairKeyRef.current !== null) {
+        preparedPairKeyRef.current = null;
+        worker.postMessage({ type: "clear-bake-cache" });
+      }
+      return;
+    }
+    if (preparedPairKeyRef.current === bakePairKey) {
+      return;
+    }
+    let cancelled = false;
+    const selected = bakeItems.slice(0, 2).map((i) => i.file);
+    void Promise.all(selected.map((f) => f.arrayBuffer())).then((buffers) => {
+      if (cancelled) return;
+      const files = selected.map((f, idx) => ({
+        name: f.name || `input${idx + 1}.jpg`,
+        buffer: buffers[idx],
+      }));
+      preparedPairKeyRef.current = bakePairKey;
+      worker.postMessage(
+        {
+          type: "prepare-bake",
+          pairKey: bakePairKey,
+          files,
+          scale: bakeScaleRef.current,
+        },
+        files.map((f) => f.buffer),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [bakePairKey, bakeAnalysis.warning, bakeItems]);
+
   const handleBake = async () => {
     if (isRunning) return;
-    if (bakeItems.length !== 2) {
+    if (bakeItems.length !== 2 || !bakePairKey) {
       setStatus({ key: "statusNeedTwoJpegs" });
       return;
     }
@@ -493,27 +539,41 @@ export default function App() {
       sdrBaselineSize: bakeAnalysis.sdrItem?.file.size ?? null,
     };
 
+    const outName = (bakeOutName || "").trim() || bakeDefaultOut;
+    const opts = {
+      outName,
+      gainmapQ: bakeInputs.gainmapQ,
+      scale: bakeInputs.scale,
+      multichannel: bakeInputs.multichannel,
+      targetPeak: bakeInputs.targetPeak
+        ? Number(bakeInputs.targetPeak)
+        : undefined,
+      engine,
+    };
+
+    if (preparedPairKeyRef.current === bakePairKey) {
+      // Worker already holds the raw bytes and pre-decoded ImageBitmaps for this pair
+      worker.postMessage({
+        type: "bake",
+        pairKey: bakePairKey,
+        opts,
+      });
+      return;
+    }
+
     const selected = bakeItems.slice(0, 2).map((i) => i.file);
     const buffers = await Promise.all(selected.map((f) => f.arrayBuffer()));
     const files = selected.map((f, idx) => ({
       name: f.name || `input${idx + 1}.jpg`,
       buffer: buffers[idx],
     }));
-    const outName = (bakeOutName || "").trim() || bakeDefaultOut;
+    preparedPairKeyRef.current = bakePairKey;
     worker.postMessage(
       {
         type: "bake",
+        pairKey: bakePairKey,
         files,
-        opts: {
-          outName,
-          gainmapQ: bakeInputs.gainmapQ,
-          scale: bakeInputs.scale,
-          multichannel: bakeInputs.multichannel,
-          targetPeak: bakeInputs.targetPeak
-            ? Number(bakeInputs.targetPeak)
-            : undefined,
-          engine,
-        },
+        opts,
       },
       files.map((f) => f.buffer),
     );

@@ -9,12 +9,18 @@ import {
 import {
   bakeUltraHdrNative,
   buildMotionPhotoNative,
+  clearBakeCacheNative,
   NativeBakeUnsupportedError,
+  prepareBakeNative,
 } from "./native";
 import type { WorkerRequest, WorkerStatus } from "./types/worker";
 
 const rootDir = new Directory(new Map());
 let wasmModulePromise: Promise<WebAssembly.Module> | null = null;
+let cachedRawPair: {
+  pairKey: string;
+  files: Array<{ name: string; bytes: Uint8Array }>;
+} | null = null;
 
 function resetFs() {
   rootDir.contents = new Map();
@@ -94,55 +100,85 @@ function loadWasmModule(): Promise<WebAssembly.Module> {
 const SAFE_BAKE_NAMES = ["input1.jpg", "input2.jpg"];
 const SAFE_MOTION_NAMES = ["motion1.bin", "motion2.bin"];
 
-async function runBakeWasi(req: Extract<WorkerRequest, { type: "bake" }>) {
+function resolveBakeFiles(
+  req: Extract<WorkerRequest, { type: "bake" }>,
+): Array<{ name: string; bytes: Uint8Array }> {
+  if (req.files && req.files.length === 2) {
+    const resolved = req.files.slice(0, 2).map((f) => ({
+      name: f.name,
+      bytes: new Uint8Array(f.buffer),
+    }));
+    if (req.pairKey) {
+      cachedRawPair = { pairKey: req.pairKey, files: resolved };
+    }
+    return resolved;
+  }
+  if (req.pairKey && cachedRawPair && cachedRawPair.pairKey === req.pairKey) {
+    return cachedRawPair.files;
+  }
+  throw new Error("Need exactly two JPEG inputs");
+}
+
+async function runBakeWasi(
+  files: Array<{ name: string; bytes: Uint8Array }>,
+  opts: Extract<WorkerRequest, { type: "bake" }>["opts"],
+) {
   emit({ type: "status", payload: "Preparing WASI FS…" });
   resetFs();
-  const files = req.files.slice(0, 2);
-  for (let i = 0; i < files.length; i++) {
-    writeFile(SAFE_BAKE_NAMES[i], new Uint8Array(files[i].buffer));
+  for (let i = 0; i < 2; i++) {
+    writeFile(SAFE_BAKE_NAMES[i], files[i].bytes);
   }
 
   const args = [
     "ultrahdr-bake.wasm",
     "--out",
-    req.opts.outName,
+    opts.outName,
     "--gm-q",
-    req.opts.gainmapQ.toString(),
+    opts.gainmapQ.toString(),
     "--scale",
-    req.opts.scale.toString(),
+    opts.scale.toString(),
   ];
-  args.push(`--multichannel=${req.opts.multichannel}`);
-  if (req.opts.targetPeak !== undefined) {
-    args.push("--target-peak", req.opts.targetPeak.toString());
+  args.push(`--multichannel=${opts.multichannel}`);
+  if (opts.targetPeak !== undefined) {
+    args.push("--target-peak", opts.targetPeak.toString());
   }
   // Always rely on CLI auto-detection: provide two positional inputs.
   args.push(SAFE_BAKE_NAMES[0], SAFE_BAKE_NAMES[1]);
 
-  await runCli(args, req.opts.outName);
+  await runCli(args, opts.outName);
+}
+
+async function runPrepareBake(
+  req: Extract<WorkerRequest, { type: "prepare-bake" }>,
+) {
+  if (req.files.length !== 2) return;
+  const files = req.files.slice(0, 2).map((f) => ({
+    name: f.name,
+    bytes: new Uint8Array(f.buffer),
+  }));
+  cachedRawPair = { pairKey: req.pairKey, files };
+  try {
+    await prepareBakeNative(req.pairKey, files[0], files[1], req.scale);
+  } catch {
+    // Silent best-effort background pre-decode; errors will surface on actual bake if any.
+  }
 }
 
 async function runBake(req: Extract<WorkerRequest, { type: "bake" }>) {
-  if (req.files.length !== 2) {
-    throw new Error("Need exactly two JPEG inputs");
-  }
+  const files = resolveBakeFiles(req);
   const engine = req.opts.engine ?? "native";
   if (engine === "native") {
     emit({ type: "status", payload: "Running native GPU pipeline…" });
     try {
       const outBytes = await bakeUltraHdrNative(
-        {
-          name: req.files[0].name,
-          bytes: new Uint8Array(req.files[0].buffer),
-        },
-        {
-          name: req.files[1].name,
-          bytes: new Uint8Array(req.files[1].buffer),
-        },
+        files[0],
+        files[1],
         {
           gainmapQ: req.opts.gainmapQ,
           scale: req.opts.scale,
           multichannel: req.opts.multichannel,
           targetPeak: req.opts.targetPeak,
+          pairKey: req.pairKey,
         },
         (line) => emit({ type: "stdout", payload: line }),
       );
@@ -159,7 +195,7 @@ async function runBake(req: Extract<WorkerRequest, { type: "bake" }>) {
       }
     }
   }
-  await runBakeWasi(req);
+  await runBakeWasi(files, req.opts);
 }
 
 async function runMotion(req: Extract<WorkerRequest, { type: "motion" }>) {
@@ -254,7 +290,12 @@ async function runCli(args: string[], outName: string) {
 
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
-  if (req.type === "bake") {
+  if (req.type === "prepare-bake") {
+    void runPrepareBake(req);
+  } else if (req.type === "clear-bake-cache") {
+    cachedRawPair = null;
+    clearBakeCacheNative();
+  } else if (req.type === "bake") {
     runBake(req).catch((err) =>
       emit({ type: "error", payload: err.message || String(err) }),
     );

@@ -1,11 +1,13 @@
 // Browser-native WebGL2 + createImageBitmap UltraHDR GainMap baker.
 // Uses the browser's native multi-threaded SIMD JPEG decoder (createImageBitmap)
-// and a persistent WebGL2 context to compute the GainMap in tens of milliseconds
-// even for 30-60MP camera photos.
+// and a persistent WebGL2 context with background pre-decoding and GainMap canvas
+// caching so parameter tweaks (Q / targetPeak / multichannel) complete almost instantly.
 
 import {
   type ColorGamut,
   type GainMapMetadata,
+  type ParsedJpegImage,
+  type ParsedUltraHdr,
   createDecodeBlobWithoutExif,
   detectIccColorGamut,
   gamutLabel,
@@ -26,6 +28,8 @@ export interface NativeBakeOptions {
   scale: number;
   multichannel: boolean;
   targetPeak?: number;
+  /** Stable identifier for the input pair to enable decode & canvas caching */
+  pairKey?: string;
 }
 
 const SDR_WHITE_NITS = 203.0;
@@ -309,17 +313,270 @@ interface CachedGlState {
   };
 }
 
+interface ParsedPair {
+  pairKey: string;
+  hdrName: string;
+  hdr: ParsedUltraHdr;
+  hdrGamut: ColorGamut;
+  sdrBytes: Uint8Array;
+  sdrParsed: ParsedJpegImage;
+  sdrGamut: ColorGamut;
+  fullW: number;
+  fullH: number;
+}
+
+interface DecodedBitmaps {
+  scale: number;
+  gmW: number;
+  gmH: number;
+  hdrBaseBmp: ImageBitmap;
+  hdrGmBmp: ImageBitmap;
+  sdrBaseBmp: ImageBitmap;
+}
+
+interface CachedDecodeEntry {
+  pairKey: string;
+  scale: number;
+  generation: number;
+  promise: Promise<DecodedBitmaps>;
+  resolved: DecodedBitmaps | null;
+}
+
+interface CachedRenderedCanvas {
+  pairKey: string;
+  scale: number;
+  multichannel: boolean;
+  gmW: number;
+  gmH: number;
+  minLog2: number;
+  maxLog2: number;
+  srcTargetPeak: number;
+}
+
 let cachedGl: CachedGlState | null = null;
+let cachedPair: ParsedPair | null = null;
+let cachedDecode: CachedDecodeEntry | null = null;
+let cachedCanvasRender: CachedRenderedCanvas | null = null;
+let cacheGeneration = 0;
+
+function closeBitmaps(bmps: DecodedBitmaps | null) {
+  if (!bmps) return;
+  bmps.hdrBaseBmp.close();
+  bmps.hdrGmBmp.close();
+  bmps.sdrBaseBmp.close();
+}
+
+function dropDecodedCache() {
+  cacheGeneration++;
+  if (cachedDecode?.resolved) {
+    closeBitmaps(cachedDecode.resolved);
+  }
+  cachedDecode = null;
+  cachedCanvasRender = null;
+}
+
+/**
+ * Release cached input bytes, decoded ImageBitmaps, and rendered GainMap state.
+ */
+export function clearBakeCacheNative(): void {
+  dropDecodedCache();
+  cachedPair = null;
+}
+
+/**
+ * Check whether the given pairKey is already parsed and cached in this worker.
+ */
+export function hasCachedPairNative(pairKey: string): boolean {
+  return cachedPair !== null && cachedPair.pairKey === pairKey;
+}
+
+function parseInputPair(
+  pairKey: string,
+  fileA: { name: string; bytes: Uint8Array },
+  fileB: { name: string; bytes: Uint8Array },
+): ParsedPair {
+  const hdrA = parseUltraHdrJpeg(fileA.bytes);
+  const hdrB = parseUltraHdrJpeg(fileB.bytes);
+  if (hdrA && hdrB) {
+    throw new Error(
+      "Both inputs contain UltraHDR gain maps; provide one HDR and one SDR JPEG.",
+    );
+  }
+  if (!hdrA && !hdrB) {
+    throw new Error(
+      "Could not find ISO 21496-1 or XMP gain map metadata in either input.",
+    );
+  }
+
+  const hdr = (hdrA ?? hdrB)!;
+  const hdrName = hdrA ? fileA.name : fileB.name;
+  const sdrBytes = hdrA ? fileB.bytes : fileA.bytes;
+  const sdrParsed = parseJpegImage(sdrBytes, 0);
+  if (!sdrParsed || sdrParsed.width === 0 || sdrParsed.height === 0) {
+    throw new Error("SDR input is not a valid JPEG.");
+  }
+  if (hdr.metadata.backwardDirection) {
+    throw new NativeBakeUnsupportedError(
+      "HDR-as-base gain maps are not supported in native mode",
+    );
+  }
+
+  const fullW = sdrParsed.width;
+  const fullH = sdrParsed.height;
+  if (hdr.primary.width !== fullW || hdr.primary.height !== fullH) {
+    throw new Error(
+      `Resolution mismatch: HDR is ${hdr.primary.width}x${hdr.primary.height}, SDR is ${fullW}x${fullH}`,
+    );
+  }
+
+  const hdrGamut: ColorGamut = hdr.gamut ?? "p3";
+  const sdrGamut: ColorGamut =
+    detectIccColorGamut(sdrParsed.iccProfile) ?? "p3";
+
+  return {
+    pairKey,
+    hdrName,
+    hdr,
+    hdrGamut,
+    sdrBytes,
+    sdrParsed,
+    sdrGamut,
+    fullW,
+    fullH,
+  };
+}
+
+function getOrStartDecode(
+  pair: ParsedPair,
+  scale: number,
+): { entry: CachedDecodeEntry; cacheHit: boolean } {
+  if (
+    cachedDecode &&
+    cachedDecode.pairKey === pair.pairKey &&
+    cachedDecode.scale === scale
+  ) {
+    return { entry: cachedDecode, cacheHit: true };
+  }
+
+  dropDecodedCache();
+  const gen = cacheGeneration;
+  const gmW = Math.max(1, Math.floor(pair.fullW / scale));
+  const gmH = Math.max(1, Math.floor(pair.fullH / scale));
+
+  const baseDecodeOpts: ImageBitmapOptions =
+    scale > 1
+      ? {
+          colorSpaceConversion: "none",
+          premultiplyAlpha: "none",
+          resizeWidth: gmW,
+          resizeHeight: gmH,
+          resizeQuality: "low",
+        }
+      : {
+          colorSpaceConversion: "none",
+          premultiplyAlpha: "none",
+        };
+
+  const shouldResizeSrcGm =
+    pair.hdr.gainMap.width > gmW || pair.hdr.gainMap.height > gmH;
+  const gmDecodeOpts: ImageBitmapOptions = shouldResizeSrcGm
+    ? {
+        colorSpaceConversion: "none",
+        premultiplyAlpha: "none",
+        resizeWidth: gmW,
+        resizeHeight: gmH,
+        resizeQuality: "low",
+      }
+    : {
+        colorSpaceConversion: "none",
+        premultiplyAlpha: "none",
+      };
+
+  const entry: CachedDecodeEntry = {
+    pairKey: pair.pairKey,
+    scale,
+    generation: gen,
+    resolved: null,
+    promise: Promise.all([
+      createImageBitmap(
+        createDecodeBlobWithoutExif(pair.hdr.primaryBytes, pair.hdr.primary),
+        baseDecodeOpts,
+      ),
+      createImageBitmap(
+        createDecodeBlobWithoutExif(pair.hdr.gainMapBytes, pair.hdr.gainMap),
+        gmDecodeOpts,
+      ),
+      createImageBitmap(
+        createDecodeBlobWithoutExif(pair.sdrBytes, pair.sdrParsed),
+        baseDecodeOpts,
+      ),
+    ]).then(
+      ([hdrBaseBmp, hdrGmBmp, sdrBaseBmp]) => {
+        const result: DecodedBitmaps = {
+          scale,
+          gmW,
+          gmH,
+          hdrBaseBmp,
+          hdrGmBmp,
+          sdrBaseBmp,
+        };
+        if (gen !== cacheGeneration || cachedDecode !== entry) {
+          // Stale decode completed after clear/eviction; close immediately.
+          closeBitmaps(result);
+          throw new Error("Pre-decode cancelled");
+        }
+        entry.resolved = result;
+        return result;
+      },
+      (err) => {
+        if (cachedDecode === entry) {
+          cachedDecode = null;
+        }
+        throw err;
+      },
+    ),
+  };
+
+  cachedDecode = entry;
+  return { entry, cacheHit: false };
+}
+
+/**
+ * Pre-parse and pre-decode an HDR + SDR pair in the background right after file
+ * selection, so clicking Bake later runs with ~0 ms decode time.
+ */
+export async function prepareBakeNative(
+  pairKey: string,
+  fileA: { name: string; bytes: Uint8Array },
+  fileB: { name: string; bytes: Uint8Array },
+  scale: number,
+): Promise<void> {
+  if (
+    typeof OffscreenCanvas === "undefined" ||
+    typeof createImageBitmap !== "function"
+  ) {
+    return;
+  }
+  const normalizedScale = Math.max(1, Math.floor(scale));
+  if (!cachedPair || cachedPair.pairKey !== pairKey) {
+    dropDecodedCache();
+    cachedPair = parseInputPair(pairKey, fileA, fileB);
+  }
+  const { entry } = getOrStartDecode(cachedPair, normalizedScale);
+  await entry.promise;
+}
 
 function getOrCreateGlState(gmW: number, gmH: number): CachedGlState {
   if (cachedGl && !cachedGl.gl.isContextLost()) {
     if (cachedGl.canvas.width !== gmW || cachedGl.canvas.height !== gmH) {
       cachedGl.canvas.width = gmW;
       cachedGl.canvas.height = gmH;
+      cachedCanvasRender = null;
     }
     return cachedGl;
   }
 
+  cachedCanvasRender = null;
   const canvas = new OffscreenCanvas(gmW, gmH);
   const gl = canvas.getContext("webgl2", {
     alpha: false,
@@ -446,9 +703,16 @@ function uploadBitmapTexture(
   return tex;
 }
 
-export async function bakeUltraHdrNative(
+function defaultPairKey(
   fileA: { name: string; bytes: Uint8Array },
   fileB: { name: string; bytes: Uint8Array },
+): string {
+  return `${fileA.name}:${fileA.bytes.byteLength}|${fileB.name}:${fileB.bytes.byteLength}`;
+}
+
+export async function bakeUltraHdrNative(
+  fileA: { name: string; bytes: Uint8Array } | null,
+  fileB: { name: string; bytes: Uint8Array } | null,
   opts: NativeBakeOptions,
   log: (line: string) => void,
 ): Promise<Uint8Array> {
@@ -463,54 +727,35 @@ export async function bakeUltraHdrNative(
 
   const t0 = performance.now();
 
-  // 1. Auto-detect which input is HDR (UltraHDR with GainMap) vs SDR
-  const hdrA = parseUltraHdrJpeg(fileA.bytes);
-  const hdrB = parseUltraHdrJpeg(fileB.bytes);
-  if (hdrA && hdrB) {
-    throw new Error(
-      "Both inputs contain UltraHDR gain maps; provide one HDR and one SDR JPEG.",
-    );
-  }
-  if (!hdrA && !hdrB) {
-    throw new Error(
-      "Could not find ISO 21496-1 or XMP gain map metadata in either input.",
-    );
+  // 1. Resolve parsed HDR/SDR pair (from cache if pairKey matches)
+  const pairKey =
+    opts.pairKey ??
+    (fileA && fileB ? defaultPairKey(fileA, fileB) : cachedPair?.pairKey);
+  if (!pairKey) {
+    throw new Error("Missing input JPEG files.");
   }
 
-  const hdr = (hdrA ?? hdrB)!;
-  const hdrName = hdrA ? fileA.name : fileB.name;
-  const sdrBytes = hdrA ? fileB.bytes : fileA.bytes;
-  const sdrParsed = parseJpegImage(sdrBytes, 0);
-  if (!sdrParsed || sdrParsed.width === 0 || sdrParsed.height === 0) {
-    throw new Error("SDR input is not a valid JPEG.");
-  }
-  if (hdr.metadata.backwardDirection) {
-    throw new NativeBakeUnsupportedError(
-      "HDR-as-base gain maps are not supported in native mode",
-    );
-  }
-
-  const fullW = sdrParsed.width;
-  const fullH = sdrParsed.height;
-  if (hdr.primary.width !== fullW || hdr.primary.height !== fullH) {
-    throw new Error(
-      `Resolution mismatch: HDR is ${hdr.primary.width}x${hdr.primary.height}, SDR is ${fullW}x${fullH}`,
-    );
+  let pair: ParsedPair;
+  if (cachedPair && cachedPair.pairKey === pairKey) {
+    pair = cachedPair;
+  } else {
+    if (!fileA || !fileB) {
+      throw new Error("Cached input pair expired; please re-select files.");
+    }
+    dropDecodedCache();
+    pair = parseInputPair(pairKey, fileA, fileB);
+    cachedPair = pair;
   }
 
-  const hdrGamut: ColorGamut = hdr.gamut ?? "p3";
-  const sdrGamut: ColorGamut =
-    detectIccColorGamut(sdrParsed.iccProfile) ?? "p3";
-
-  log(`Auto-detected HDR input: ${hdrName} (native GPU pipeline)`);
-  log(`HDR ICC gamut: ${gamutLabel(hdrGamut)}`);
-  log(`SDR ICC gamut: ${gamutLabel(sdrGamut)}`);
+  log(`Auto-detected HDR input: ${pair.hdrName} (native GPU pipeline)`);
+  log(`HDR ICC gamut: ${gamutLabel(pair.hdrGamut)}`);
+  log(`SDR ICC gamut: ${gamutLabel(pair.sdrGamut)}`);
 
   const scale = Math.max(1, Math.floor(opts.scale));
-  const gmW = Math.max(1, Math.floor(fullW / scale));
-  const gmH = Math.max(1, Math.floor(fullH / scale));
+  const gmW = Math.max(1, Math.floor(pair.fullW / scale));
+  const gmH = Math.max(1, Math.floor(pair.fullH / scale));
 
-  // 2. Acquire or reuse persistent WebGL2 context & compiled programs
+  // 2. Acquire persistent WebGL2 context & compiled programs
   const state = getOrCreateGlState(gmW, gmH);
   const { gl, canvas } = state;
 
@@ -520,310 +765,308 @@ export async function bakeUltraHdrNative(
     );
   }
 
-  // Use RGBA16F when GainMap > 8MP (cuts VRAM & bandwidth in half; ~0.008 stop precision << 8-bit step)
-  const floatInternalFormat =
-    state.hasFloat && gmW * gmH <= 8_000_000 ? gl.RGBA32F : gl.RGBA16F;
+  // Fast path: if only gainmapQ / targetPeak / outName changed, reuse the already-rendered
+  // GainMap canvas directly (0 ms decode + 0 ms GPU!).
+  const canReuseCanvas =
+    cachedCanvasRender !== null &&
+    cachedCanvasRender.pairKey === pair.pairKey &&
+    cachedCanvasRender.scale === scale &&
+    cachedCanvasRender.multichannel === opts.multichannel &&
+    cachedCanvasRender.gmW === gmW &&
+    cachedCanvasRender.gmH === gmH &&
+    !gl.isContextLost();
 
-  // 3. Parallel native JPEG decoding.
-  // When scale > 1, decode directly to target GainMap size (gmW x gmH) via createImageBitmap
-  // so GPU texture upload drops 4x (360 MB -> 90 MB on 30MP) and 60MP photos fit inside 8192 textures.
-  const tDec0 = performance.now();
-  const baseDecodeOpts: ImageBitmapOptions =
-    scale > 1
-      ? {
-          colorSpaceConversion: "none",
-          premultiplyAlpha: "none",
-          resizeWidth: gmW,
-          resizeHeight: gmH,
-          resizeQuality: "low",
-        }
-      : {
-          colorSpaceConversion: "none",
-          premultiplyAlpha: "none",
-        };
+  let minLog2: number;
+  let maxLog2: number;
+  let decodeMs = 0;
+  let gpuMs = 0;
+  let cacheTag = "";
 
-  const shouldResizeSrcGm = hdr.gainMap.width > gmW || hdr.gainMap.height > gmH;
-  const gmDecodeOpts: ImageBitmapOptions = shouldResizeSrcGm
-    ? {
-        colorSpaceConversion: "none",
-        premultiplyAlpha: "none",
-        resizeWidth: gmW,
-        resizeHeight: gmH,
-        resizeQuality: "low",
-      }
-    : {
-        colorSpaceConversion: "none",
-        premultiplyAlpha: "none",
-      };
-
-  const [hdrBaseBmp, hdrGmBmp, sdrBaseBmp] = await Promise.all([
-    createImageBitmap(
-      createDecodeBlobWithoutExif(hdr.primaryBytes, hdr.primary),
-      baseDecodeOpts,
-    ),
-    createImageBitmap(
-      createDecodeBlobWithoutExif(hdr.gainMapBytes, hdr.gainMap),
-      gmDecodeOpts,
-    ),
-    createImageBitmap(
-      createDecodeBlobWithoutExif(sdrBytes, sdrParsed),
-      baseDecodeOpts,
-    ),
-  ]);
-  const tDec1 = performance.now();
-
-  const textures: WebGLTexture[] = [];
-
-  try {
-    // 4. Upload decoded images to GPU textures
-    const gmExact = hdrGmBmp.width === gmW && hdrGmBmp.height === gmH;
-    const hdrBaseTex = uploadBitmapTexture(gl, hdrBaseBmp, false);
-    const hdrGmTex = uploadBitmapTexture(gl, hdrGmBmp, !gmExact);
-    const sdrBaseTex = uploadBitmapTexture(gl, sdrBaseBmp, false);
-    textures.push(hdrBaseTex, hdrGmTex, sdrBaseTex);
-
-    hdrBaseBmp.close();
-    hdrGmBmp.close();
-    sdrBaseBmp.close();
-
-    gl.bindVertexArray(state.vao);
-
-    // 5. Pass 1: compute per-pixel log2 gain into gainTex
-    const gainTex = createFloatTexture(gl, gmW, gmH, floatInternalFormat);
-    textures.push(gainTex);
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
-    gl.framebufferTexture2D(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT0,
-      gl.TEXTURE_2D,
-      gainTex,
-      0,
-    );
-    gl.framebufferTexture2D(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT1,
-      gl.TEXTURE_2D,
-      null,
-      0,
-    );
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-      throw new NativeBakeUnsupportedError("Float FBO incomplete");
+  if (canReuseCanvas && cachedCanvasRender) {
+    minLog2 = cachedCanvasRender.minLog2;
+    maxLog2 = cachedCanvasRender.maxLog2;
+    cacheTag = " [reused GainMap canvas]";
+  } else {
+    // 3. Get or await pre-decoded ImageBitmaps at target (gmW x gmH)
+    const tDec0 = performance.now();
+    const { entry, cacheHit } = getOrStartDecode(pair, scale);
+    const decoded = await entry.promise;
+    const tDec1 = performance.now();
+    decodeMs = tDec1 - tDec0;
+    if (cacheHit) {
+      cacheTag = " [cached decode]";
     }
 
-    gl.viewport(0, 0, gmW, gmH);
-    gl.useProgram(state.prog1);
+    // Use RGBA16F when GainMap > 8MP (cuts VRAM & bandwidth in half; ~0.008 stop precision << 8-bit step)
+    const floatInternalFormat =
+      state.hasFloat && gmW * gmH <= 8_000_000 ? gl.RGBA32F : gl.RGBA16F;
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, hdrBaseTex);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, hdrGmTex);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, sdrBaseTex);
+    const textures: WebGLTexture[] = [];
+    const tGpu0 = performance.now();
+    try {
+      // 4. Upload decoded images to GPU textures (do NOT close cached bitmaps!)
+      const gmExact =
+        decoded.hdrGmBmp.width === gmW && decoded.hdrGmBmp.height === gmH;
+      const hdrBaseTex = uploadBitmapTexture(gl, decoded.hdrBaseBmp, false);
+      const hdrGmTex = uploadBitmapTexture(gl, decoded.hdrGmBmp, !gmExact);
+      const sdrBaseTex = uploadBitmapTexture(gl, decoded.sdrBaseBmp, false);
+      textures.push(hdrBaseTex, hdrGmTex, sdrBaseTex);
 
-    gl.uniform2i(state.u1.gmSize, gmW, gmH);
-    gl.uniform1i(state.u1.gmExact, gmExact ? 1 : 0);
-    gl.uniform3fv(state.u1.srcMin, hdr.metadata.gainMapMin);
-    gl.uniform3fv(state.u1.srcMax, hdr.metadata.gainMapMax);
-    gl.uniform3fv(state.u1.srcInvGamma, [
-      1 / hdr.metadata.gamma[0],
-      1 / hdr.metadata.gamma[1],
-      1 / hdr.metadata.gamma[2],
-    ]);
-    gl.uniform3fv(state.u1.srcOffsetSdr, hdr.metadata.offsetSdr);
-    gl.uniform3fv(state.u1.srcOffsetHdr, hdr.metadata.offsetHdr);
-    gl.uniformMatrix3fv(
-      state.u1.hdrToSdr,
-      false,
-      toColumnMajorMat3(gamutMatrixRowMajor(hdrGamut, sdrGamut)),
-    );
-    gl.uniform3fv(state.u1.lumaWeights, luminanceWeights(sdrGamut));
-    gl.uniform1i(state.u1.multichannel, opts.multichannel ? 1 : 0);
+      gl.bindVertexArray(state.vao);
 
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+      // 5. Pass 1: compute per-pixel log2 gain into gainTex
+      const gainTex = createFloatTexture(gl, gmW, gmH, floatInternalFormat);
+      textures.push(gainTex);
 
-    // Free input textures immediately before reduction
-    gl.deleteTexture(hdrBaseTex);
-    gl.deleteTexture(hdrGmTex);
-    gl.deleteTexture(sdrBaseTex);
-
-    // 6. GPU parallel min/max reduction pyramid down to 1x1
-    let curMinTex = gainTex;
-    let curMaxTex = gainTex;
-    let curW = gmW;
-    let curH = gmH;
-
-    gl.useProgram(state.progReduce);
-    while (curW > 1 || curH > 1) {
-      const nextW = Math.max(1, Math.ceil(curW / 4));
-      const nextH = Math.max(1, Math.ceil(curH / 4));
-      const nextMinTex = createFloatTexture(
-        gl,
-        nextW,
-        nextH,
-        floatInternalFormat,
-      );
-      const nextMaxTex = createFloatTexture(
-        gl,
-        nextW,
-        nextH,
-        floatInternalFormat,
-      );
-      textures.push(nextMinTex, nextMaxTex);
-
+      gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
       gl.framebufferTexture2D(
         gl.FRAMEBUFFER,
         gl.COLOR_ATTACHMENT0,
         gl.TEXTURE_2D,
-        nextMinTex,
+        gainTex,
         0,
       );
       gl.framebufferTexture2D(
         gl.FRAMEBUFFER,
         gl.COLOR_ATTACHMENT1,
         gl.TEXTURE_2D,
-        nextMaxTex,
+        null,
         0,
       );
-      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
-      gl.viewport(0, 0, nextW, nextH);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      if (
+        gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
+      ) {
+        throw new NativeBakeUnsupportedError("Float FBO incomplete");
+      }
+
+      gl.viewport(0, 0, gmW, gmH);
+      gl.useProgram(state.prog1);
 
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, curMinTex);
+      gl.bindTexture(gl.TEXTURE_2D, hdrBaseTex);
       gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, curMaxTex);
-      gl.uniform2i(state.uReduce.srcSize, curW, curH);
+      gl.bindTexture(gl.TEXTURE_2D, hdrGmTex);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, sdrBaseTex);
+
+      gl.uniform2i(state.u1.gmSize, gmW, gmH);
+      gl.uniform1i(state.u1.gmExact, gmExact ? 1 : 0);
+      gl.uniform3fv(state.u1.srcMin, pair.hdr.metadata.gainMapMin);
+      gl.uniform3fv(state.u1.srcMax, pair.hdr.metadata.gainMapMax);
+      gl.uniform3fv(state.u1.srcInvGamma, [
+        1 / pair.hdr.metadata.gamma[0],
+        1 / pair.hdr.metadata.gamma[1],
+        1 / pair.hdr.metadata.gamma[2],
+      ]);
+      gl.uniform3fv(state.u1.srcOffsetSdr, pair.hdr.metadata.offsetSdr);
+      gl.uniform3fv(state.u1.srcOffsetHdr, pair.hdr.metadata.offsetHdr);
+      gl.uniformMatrix3fv(
+        state.u1.hdrToSdr,
+        false,
+        toColumnMajorMat3(gamutMatrixRowMajor(pair.hdrGamut, pair.sdrGamut)),
+      );
+      gl.uniform3fv(state.u1.lumaWeights, luminanceWeights(pair.sdrGamut));
+      gl.uniform1i(state.u1.multichannel, opts.multichannel ? 1 : 0);
+
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      curMinTex = nextMinTex;
-      curMaxTex = nextMaxTex;
-      curW = nextW;
-      curH = nextH;
+      // Free input textures immediately before reduction
+      gl.deleteTexture(hdrBaseTex);
+      gl.deleteTexture(hdrGmTex);
+      gl.deleteTexture(sdrBaseTex);
+
+      // 6. GPU parallel min/max reduction pyramid down to 1x1
+      let curMinTex = gainTex;
+      let curMaxTex = gainTex;
+      let curW = gmW;
+      let curH = gmH;
+
+      gl.useProgram(state.progReduce);
+      while (curW > 1 || curH > 1) {
+        const nextW = Math.max(1, Math.ceil(curW / 4));
+        const nextH = Math.max(1, Math.ceil(curH / 4));
+        const nextMinTex = createFloatTexture(
+          gl,
+          nextW,
+          nextH,
+          floatInternalFormat,
+        );
+        const nextMaxTex = createFloatTexture(
+          gl,
+          nextW,
+          nextH,
+          floatInternalFormat,
+        );
+        textures.push(nextMinTex, nextMaxTex);
+
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_2D,
+          nextMinTex,
+          0,
+        );
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT1,
+          gl.TEXTURE_2D,
+          nextMaxTex,
+          0,
+        );
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+        gl.viewport(0, 0, nextW, nextH);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, curMinTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, curMaxTex);
+        gl.uniform2i(state.uReduce.srcSize, curW, curH);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        curMinTex = nextMinTex;
+        curMaxTex = nextMaxTex;
+        curW = nextW;
+        curH = nextH;
+      }
+
+      // Read back 1x1 min and 1x1 max (32 bytes total)
+      const minPx = new Float32Array(4);
+      const maxPx = new Float32Array(4);
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        curMinTex,
+        0,
+      );
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT1,
+        gl.TEXTURE_2D,
+        null,
+        0,
+      );
+      gl.readBuffer(gl.COLOR_ATTACHMENT0);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, minPx);
+
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        curMaxTex,
+        0,
+      );
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, maxPx);
+
+      // Merge channel min/max to keep XMP and ISO 21496-1 consistent (matching libultrahdr)
+      minLog2 = opts.multichannel
+        ? Math.min(minPx[0], minPx[1], minPx[2])
+        : minPx[0];
+      maxLog2 = opts.multichannel
+        ? Math.max(maxPx[0], maxPx[1], maxPx[2])
+        : maxPx[0];
+
+      minLog2 = Math.min(Math.max(minLog2, -14.3), 15.6);
+      maxLog2 = Math.min(Math.max(maxLog2, -14.3), 15.6);
+      if (Math.abs(maxLog2 - minLog2) < 1e-6) {
+        maxLog2 += 0.1;
+      }
+
+      // 7. Pass 2: render quantized 8-bit GainMap to the OffscreenCanvas default framebuffer
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, gmW, gmH);
+      gl.useProgram(state.prog2);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, gainTex);
+      gl.uniform1i(state.u2.height, gmH);
+      gl.uniform3f(state.u2.minGain, minLog2, minLog2, minLog2);
+      gl.uniform3f(state.u2.maxGain, maxLog2, maxLog2, maxLog2);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.finish();
+
+      gpuMs = performance.now() - tGpu0;
+
+      cachedCanvasRender = {
+        pairKey: pair.pairKey,
+        scale,
+        multichannel: opts.multichannel,
+        gmW,
+        gmH,
+        minLog2,
+        maxLog2,
+        srcTargetPeak:
+          Math.pow(2, pair.hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS,
+      };
+    } finally {
+      for (const tex of textures) gl.deleteTexture(tex);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        null,
+        0,
+      );
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT1,
+        gl.TEXTURE_2D,
+        null,
+        0,
+      );
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
-
-    // Read back 1x1 min and 1x1 max (32 bytes total)
-    const minPx = new Float32Array(4);
-    const maxPx = new Float32Array(4);
-    gl.framebufferTexture2D(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT0,
-      gl.TEXTURE_2D,
-      curMinTex,
-      0,
-    );
-    gl.framebufferTexture2D(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT1,
-      gl.TEXTURE_2D,
-      null,
-      0,
-    );
-    gl.readBuffer(gl.COLOR_ATTACHMENT0);
-    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, minPx);
-
-    gl.framebufferTexture2D(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT0,
-      gl.TEXTURE_2D,
-      curMaxTex,
-      0,
-    );
-    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, maxPx);
-
-    // Merge channel min/max to keep XMP and ISO 21496-1 consistent (matching libultrahdr)
-    let minLog2 = opts.multichannel
-      ? Math.min(minPx[0], minPx[1], minPx[2])
-      : minPx[0];
-    let maxLog2 = opts.multichannel
-      ? Math.max(maxPx[0], maxPx[1], maxPx[2])
-      : maxPx[0];
-
-    minLog2 = Math.min(Math.max(minLog2, -14.3), 15.6);
-    maxLog2 = Math.min(Math.max(maxLog2, -14.3), 15.6);
-    if (Math.abs(maxLog2 - minLog2) < 1e-6) {
-      maxLog2 += 0.1;
-    }
-
-    // 7. Pass 2: render quantized 8-bit GainMap to the OffscreenCanvas default framebuffer
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, gmW, gmH);
-    gl.useProgram(state.prog2);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, gainTex);
-    gl.uniform1i(state.u2.height, gmH);
-    gl.uniform3f(state.u2.minGain, minLog2, minLog2, minLog2);
-    gl.uniform3f(state.u2.maxGain, maxLog2, maxLog2, maxLog2);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.finish();
-
-    const tGpu1 = performance.now();
-
-    // 8. Encode GainMap with browser's native SIMD JPEG encoder
-    const quality = Math.min(1, Math.max(0.01, opts.gainmapQ / 100));
-    const gmBlob = await canvas.convertToBlob({
-      type: "image/jpeg",
-      quality,
-    });
-    const gmBytes = new Uint8Array(await gmBlob.arrayBuffer());
-    const tEnc1 = performance.now();
-
-    // 9. Losslessly mux original SDR JPEG + GainMap JPEG + ISO 21496-1 + XMP + MPF
-    const srcTargetPeak =
-      Math.pow(2, hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS;
-    const targetPeak =
-      opts.targetPeak && opts.targetPeak > 0
-        ? opts.targetPeak
-        : srcTargetPeak > 0
-          ? srcTargetPeak
-          : 1600.0;
-    const hdrCapacityMax = Math.max(0, Math.log2(targetPeak / SDR_WHITE_NITS));
-
-    log(
-      `Source gain map target peak: ${srcTargetPeak.toFixed(1)} nits (hdr_capacity_max=${Math.pow(2, hdr.metadata.hdrCapacityMax).toFixed(3)})`,
-    );
-    log(`Using target peak brightness: ${targetPeak.toFixed(1)} nits`);
-
-    const outMeta: GainMapMetadata = {
-      gainMapMin: [minLog2, minLog2, minLog2],
-      gainMapMax: [maxLog2, maxLog2, maxLog2],
-      gamma: [1, 1, 1],
-      offsetSdr: [GAIN_OFFSET, GAIN_OFFSET, GAIN_OFFSET],
-      offsetHdr: [GAIN_OFFSET, GAIN_OFFSET, GAIN_OFFSET],
-      hdrCapacityMin: 0,
-      hdrCapacityMax,
-      useBaseColorSpace: true,
-      backwardDirection: false,
-    };
-
-    const output = muxUltraHdrJpeg(sdrBytes, sdrParsed, gmBytes, outMeta);
-    const tEnd = performance.now();
-    log(
-      `Native GPU bake complete in ${(tEnd - t0).toFixed(0)} ms (decode ${(tDec1 - tDec0).toFixed(0)} ms, GPU ${(tGpu1 - tDec1).toFixed(0)} ms, encode ${(tEnc1 - tGpu1).toFixed(0)} ms, mux ${(tEnd - tEnc1).toFixed(0)} ms)`,
-    );
-
-    return output;
-  } finally {
-    hdrBaseBmp.close();
-    hdrGmBmp.close();
-    sdrBaseBmp.close();
-    for (const tex of textures) gl.deleteTexture(tex);
-    // Detach FBO attachments so freed textures are released immediately
-    gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
-    gl.framebufferTexture2D(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT0,
-      gl.TEXTURE_2D,
-      null,
-      0,
-    );
-    gl.framebufferTexture2D(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT1,
-      gl.TEXTURE_2D,
-      null,
-      0,
-    );
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
+
+  // 8. Encode GainMap with browser's native SIMD JPEG encoder
+  const tEnc0 = performance.now();
+  const quality = Math.min(1, Math.max(0.01, opts.gainmapQ / 100));
+  const gmBlob = await canvas.convertToBlob({
+    type: "image/jpeg",
+    quality,
+  });
+  const gmBytes = new Uint8Array(await gmBlob.arrayBuffer());
+  const tEnc1 = performance.now();
+
+  // 9. Losslessly mux original SDR JPEG + GainMap JPEG + ISO 21496-1 + XMP + MPF
+  const srcTargetPeak =
+    Math.pow(2, pair.hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS;
+  const targetPeak =
+    opts.targetPeak && opts.targetPeak > 0
+      ? opts.targetPeak
+      : srcTargetPeak > 0
+        ? srcTargetPeak
+        : 1600.0;
+  const hdrCapacityMax = Math.max(0, Math.log2(targetPeak / SDR_WHITE_NITS));
+
+  log(
+    `Source gain map target peak: ${srcTargetPeak.toFixed(1)} nits (hdr_capacity_max=${Math.pow(2, pair.hdr.metadata.hdrCapacityMax).toFixed(3)})`,
+  );
+  log(`Using target peak brightness: ${targetPeak.toFixed(1)} nits`);
+
+  const outMeta: GainMapMetadata = {
+    gainMapMin: [minLog2, minLog2, minLog2],
+    gainMapMax: [maxLog2, maxLog2, maxLog2],
+    gamma: [1, 1, 1],
+    offsetSdr: [GAIN_OFFSET, GAIN_OFFSET, GAIN_OFFSET],
+    offsetHdr: [GAIN_OFFSET, GAIN_OFFSET, GAIN_OFFSET],
+    hdrCapacityMin: 0,
+    hdrCapacityMax,
+    useBaseColorSpace: true,
+    backwardDirection: false,
+  };
+
+  const output = muxUltraHdrJpeg(
+    pair.sdrBytes,
+    pair.sdrParsed,
+    gmBytes,
+    outMeta,
+  );
+  const tEnd = performance.now();
+  log(
+    `Native GPU bake complete in ${(tEnd - t0).toFixed(0)} ms${cacheTag} (decode ${decodeMs.toFixed(0)} ms, GPU ${gpuMs.toFixed(0)} ms, encode ${(tEnc1 - tEnc0).toFixed(0)} ms, mux ${(tEnd - tEnc1).toFixed(0)} ms)`,
+  );
+
+  return output;
 }

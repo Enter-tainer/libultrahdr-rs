@@ -12,9 +12,21 @@ export type InFile = {
   buffer: ArrayBuffer;
 };
 
+export type PrepareBakeRequest = {
+  type: "prepare-bake";
+  pairKey: string;
+  files: InFile[];
+  scale: number;
+};
+
+export type ClearBakeCacheRequest = {
+  type: "clear-bake-cache";
+};
+
 export type BakeRequest = {
   type: "bake";
-  files: InFile[];
+  pairKey?: string;
+  files?: InFile[];
   opts: {
     outName: string;
     gainmapQ: number;
@@ -35,4 +47,8 @@ export type MotionRequest = {
   };
 };
 
-export type WorkerRequest = BakeRequest | MotionRequest;
+export type WorkerRequest =
+  | PrepareBakeRequest
+  | ClearBakeCacheRequest
+  | BakeRequest
+  | MotionRequest;
