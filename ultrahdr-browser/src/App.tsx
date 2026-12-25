@@ -20,7 +20,7 @@ import {
   type Lang,
   type TranslationKey,
 } from "./lib/i18n";
-import type { WorkerStatus } from "./types/worker";
+import type { EngineKind, WorkerStatus } from "./types/worker";
 
 type Mode = "bake" | "motion";
 type StatusEntry = {
@@ -94,6 +94,7 @@ function defaultMotionOutName(files: File[]) {
 export default function App() {
   const { t, translateStatus, lang, setLang } = useI18n();
   const [mode, setMode] = React.useState<Mode>("bake");
+  const [engine, setEngine] = React.useState<EngineKind>("native");
   const [status, setStatus] = React.useState<StatusEntry>({
     key: "statusIdle",
   });
@@ -248,6 +249,7 @@ export default function App() {
           targetPeak: bakeInputs.targetPeak
             ? Number(bakeInputs.targetPeak)
             : undefined,
+          engine,
         },
       },
       files.map((f) => f.buffer),
@@ -282,6 +284,7 @@ export default function App() {
           timestampUs: motionInputs.timestampUs
             ? Number(motionInputs.timestampUs)
             : undefined,
+          engine,
         },
       },
       files.map((f) => f.buffer),
@@ -319,26 +322,46 @@ export default function App() {
             </svg>
             {t("repoLink")}
           </a>
-          <div className="flex items-center gap-2">
-            <Label className="text-slate-300">{t("languageLabel")}</Label>
-            <Select
-              aria-label={t("languageLabel")}
-              value={lang}
-              onChange={(e) => setLang(e.target.value as Lang)}
-              className="w-40"
-            >
-              {supportedLanguages.map((item) => (
-                <option key={item.value} value={item.value}>
-                  {item.label}
-                </option>
-              ))}
-            </Select>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <Label className="text-slate-300" title={t("tooltipEngine")}>
+                {t("engineLabel")}
+              </Label>
+              <Select
+                aria-label={t("engineLabel")}
+                value={engine}
+                onChange={(e) => setEngine(e.target.value as EngineKind)}
+                className="w-44"
+              >
+                <option value="native">{t("engineNative")}</option>
+                <option value="wasi">{t("engineWasi")}</option>
+              </Select>
+            </div>
+            <div className="flex items-center gap-2">
+              <Label className="text-slate-300">{t("languageLabel")}</Label>
+              <Select
+                aria-label={t("languageLabel")}
+                value={lang}
+                onChange={(e) => setLang(e.target.value as Lang)}
+                className="w-40"
+              >
+                {supportedLanguages.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {item.label}
+                  </option>
+                ))}
+              </Select>
+            </div>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-900/50 px-4 py-3 text-sm text-slate-300">
             <p>
               {t("statusLabel")}: {resolvedStatus}
             </p>
-            <p className="text-xs text-slate-500">{t("statusUsesShim")}</p>
+            <p className="text-xs text-slate-500">
+              {engine === "native"
+                ? t("statusUsesNative")
+                : t("statusUsesShim")}
+            </p>
           </div>
         </div>
       </header>

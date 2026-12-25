@@ -1,7 +1,8 @@
-# UltraHDR browser demo (WASI)
+# UltraHDR browser demo (Native GPU + WASI)
 
-Minimal example that runs the `ultrahdr-bake` WASI binary in the browser using `@bjorn3/browser_wasi_shim`.
-Users can upload an HDR (gain-map) JPEG and an SDR JPEG, and the wasm binary produces an UltraHDR JPEG entirely client-side.
+Minimal web app that bakes UltraHDR JPEGs and Motion Photos entirely client-side:
+- **Native GPU (default)**: uses browser-native JPEG decoding (`createImageBitmap`), WebGL2 shaders for GainMap computation, and lossless pure-TS ISO 21496-1 / XMP / MPF / Motion Photo muxing (~0.5–0.8s for 30MP camera photos).
+- **WASI (`libultrahdr`)**: runs the `ultrahdr-bake` WASI binary via `@bjorn3/browser_wasi_shim` (selectable in the UI and used as an automatic fallback if WebGL2 float targets are unavailable).
 
 ## Prereqs
 - Node 18+ / pnpm

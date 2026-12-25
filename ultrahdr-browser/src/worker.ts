@@ -6,6 +6,11 @@ import {
   PreopenDirectory,
   ConsoleStdout,
 } from "@bjorn3/browser_wasi_shim";
+import {
+  bakeUltraHdrNative,
+  buildMotionPhotoNative,
+  NativeBakeUnsupportedError,
+} from "./native";
 import type { WorkerRequest, WorkerStatus } from "./types/worker";
 
 const rootDir = new Directory(new Map());
@@ -36,6 +41,24 @@ function emit(msg: WorkerStatus, transfer?: Transferable[]) {
   } else {
     workerSelf.postMessage(msg);
   }
+}
+
+function emitOutputBytes(outName: string, outBytes: Uint8Array) {
+  const outBuffer =
+    outBytes.byteOffset === 0 &&
+    outBytes.byteLength === outBytes.buffer.byteLength
+      ? (outBytes.buffer as ArrayBuffer)
+      : outBytes.slice().buffer;
+  emit(
+    {
+      type: "done",
+      payload: {
+        fileName: outName,
+        buffer: outBuffer,
+      },
+    },
+    [outBuffer],
+  );
 }
 
 function loadWasmModule(): Promise<WebAssembly.Module> {
@@ -71,12 +94,9 @@ function loadWasmModule(): Promise<WebAssembly.Module> {
 const SAFE_BAKE_NAMES = ["input1.jpg", "input2.jpg"];
 const SAFE_MOTION_NAMES = ["motion1.bin", "motion2.bin"];
 
-async function runBake(req: Extract<WorkerRequest, { type: "bake" }>) {
+async function runBakeWasi(req: Extract<WorkerRequest, { type: "bake" }>) {
   emit({ type: "status", payload: "Preparing WASI FS…" });
   resetFs();
-  if (req.files.length !== 2) {
-    throw new Error("Need exactly two JPEG inputs");
-  }
   const files = req.files.slice(0, 2);
   for (let i = 0; i < files.length; i++) {
     writeFile(SAFE_BAKE_NAMES[i], new Uint8Array(files[i].buffer));
@@ -101,12 +121,72 @@ async function runBake(req: Extract<WorkerRequest, { type: "bake" }>) {
   await runCli(args, req.opts.outName);
 }
 
+async function runBake(req: Extract<WorkerRequest, { type: "bake" }>) {
+  if (req.files.length !== 2) {
+    throw new Error("Need exactly two JPEG inputs");
+  }
+  const engine = req.opts.engine ?? "native";
+  if (engine === "native") {
+    emit({ type: "status", payload: "Running native GPU pipeline…" });
+    try {
+      const outBytes = await bakeUltraHdrNative(
+        {
+          name: req.files[0].name,
+          bytes: new Uint8Array(req.files[0].buffer),
+        },
+        {
+          name: req.files[1].name,
+          bytes: new Uint8Array(req.files[1].buffer),
+        },
+        {
+          gainmapQ: req.opts.gainmapQ,
+          scale: req.opts.scale,
+          multichannel: req.opts.multichannel,
+          targetPeak: req.opts.targetPeak,
+        },
+        (line) => emit({ type: "stdout", payload: line }),
+      );
+      emitOutputBytes(req.opts.outName, outBytes);
+      return;
+    } catch (err) {
+      if (err instanceof NativeBakeUnsupportedError) {
+        emit({
+          type: "stdout",
+          payload: `Native GPU pipeline unavailable (${err.message}); falling back to WASI…`,
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+  await runBakeWasi(req);
+}
+
 async function runMotion(req: Extract<WorkerRequest, { type: "motion" }>) {
-  emit({ type: "status", payload: "Preparing WASI FS…" });
-  resetFs();
   if (req.files.length !== 2) {
     throw new Error("Need exactly two inputs (photo + video)");
   }
+  const engine = req.opts.engine ?? "native";
+  if (engine === "native") {
+    emit({ type: "status", payload: "Running native GPU pipeline…" });
+    const outBytes = buildMotionPhotoNative(
+      {
+        name: req.files[0].name,
+        bytes: new Uint8Array(req.files[0].buffer),
+      },
+      {
+        name: req.files[1].name,
+        bytes: new Uint8Array(req.files[1].buffer),
+      },
+      req.opts.timestampUs ?? 0,
+      (line) => emit({ type: "stdout", payload: line }),
+    );
+    emitOutputBytes(req.opts.outName, outBytes);
+    return;
+  }
+
+  emit({ type: "status", payload: "Preparing WASI FS…" });
+  resetFs();
   const files = req.files.slice(0, 2);
   for (let i = 0; i < files.length; i++) {
     writeFile(SAFE_MOTION_NAMES[i], new Uint8Array(files[i].buffer));
@@ -166,21 +246,7 @@ async function runCli(args: string[], outName: string) {
     if (!outBytes) {
       throw new Error("Output file missing");
     }
-    const outBuffer =
-      outBytes.byteOffset === 0 &&
-      outBytes.byteLength === outBytes.buffer.byteLength
-        ? (outBytes.buffer as ArrayBuffer)
-        : outBytes.slice().buffer;
-    emit(
-      {
-        type: "done",
-        payload: {
-          fileName: outName,
-          buffer: outBuffer,
-        },
-      },
-      [outBuffer],
-    );
+    emitOutputBytes(outName, outBytes);
   } finally {
     resetFs();
   }

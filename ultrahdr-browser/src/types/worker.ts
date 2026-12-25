@@ -1,3 +1,5 @@
+export type EngineKind = "native" | "wasi";
+
 export type WorkerStatus =
   | { type: "status"; payload: string }
   | { type: "stdout"; payload: string }
@@ -19,6 +21,7 @@ export type BakeRequest = {
     scale: number;
     multichannel: boolean;
     targetPeak?: number;
+    engine?: EngineKind;
   };
 };
 
@@ -28,6 +31,7 @@ export type MotionRequest = {
   opts: {
     outName: string;
     timestampUs?: number;
+    engine?: EngineKind;
   };
 };
 
