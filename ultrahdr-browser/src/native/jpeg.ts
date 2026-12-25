@@ -44,6 +44,7 @@ export interface ParsedJpegImage {
   sosOffset: number;
   width: number;
   height: number;
+  subsampling: string;
   segments: JpegSegment[];
   exifPayload: Uint8Array | null;
   iccChunks: Uint8Array[];
@@ -147,6 +148,7 @@ export function parseJpegImage(
   let end = buf.length;
   let width = 0;
   let height = 0;
+  let subsampling = "";
   const segments: JpegSegment[] = [];
   let exifPayload: Uint8Array | null = null;
   const iccChunkMap = new Map<number, Uint8Array>();
@@ -228,9 +230,31 @@ export function parseJpegImage(
       (marker >= 0xc9 && marker <= 0xcb) ||
       (marker >= 0xcd && marker <= 0xcf)
     ) {
-      if (payload.length >= 5) {
+      if (payload.length >= 6) {
         height = readU16BE(payload, 1);
         width = readU16BE(payload, 3);
+        const ncomp = payload[5];
+        if (ncomp === 1) {
+          subsampling = "4:0:0";
+        } else if (ncomp === 3 && payload.length >= 6 + 9) {
+          const h0 = payload[7] >> 4;
+          const v0 = payload[7] & 0x0f;
+          const h1 = payload[10] >> 4;
+          const v1 = payload[10] & 0x0f;
+          const h2 = payload[13] >> 4;
+          const v2 = payload[13] & 0x0f;
+          if (h1 === 1 && v1 === 1 && h2 === 1 && v2 === 1) {
+            if (h0 === 1 && v0 === 1) subsampling = "4:4:4";
+            else if (h0 === 2 && v0 === 2) subsampling = "4:2:0";
+            else if (h0 === 2 && v0 === 1) subsampling = "4:2:2";
+            else if (h0 === 1 && v0 === 2) subsampling = "4:4:0";
+            else subsampling = `${h0}x${v0}`;
+          } else {
+            subsampling = `${h0}x${v0}/${h1}x${v1}/${h2}x${v2}`;
+          }
+        } else {
+          subsampling = `${ncomp}ch`;
+        }
       }
     } else if (marker === 0xe1) {
       if (startsWithAscii(payload, EXIF_SIGNATURE) && !exifPayload) {
@@ -270,6 +294,7 @@ export function parseJpegImage(
     sosOffset,
     width,
     height,
+    subsampling,
     segments,
     exifPayload,
     iccChunks,
@@ -606,6 +631,71 @@ export function parseUltraHdrJpeg(bytes: Uint8Array): ParsedUltraHdr | null {
   }
 
   return null;
+}
+
+export interface JpegSummary {
+  width: number;
+  height: number;
+  fileSize: number;
+  primarySize: number;
+  subsampling: string;
+  gamut: ColorGamut | null;
+  hasGainMap: boolean;
+  gainMap?: {
+    width: number;
+    height: number;
+    size: number;
+    subsampling: string;
+    targetPeakNits: number;
+    hdrCapacityMaxStops: number;
+    bytes: Uint8Array;
+  };
+  hasMotionPhoto: boolean;
+  videoSize?: number;
+}
+
+/**
+ * Inspect a JPEG (plain SDR, UltraHDR, or Motion Photo) for UI display.
+ */
+export function inspectJpegSummary(bytes: Uint8Array): JpegSummary | null {
+  const uhdr = parseUltraHdrJpeg(bytes);
+  const primary = uhdr ? uhdr.primary : parseJpegImage(bytes, 0);
+  if (!primary || primary.width === 0 || primary.height === 0) return null;
+
+  const gamut = uhdr ? uhdr.gamut : detectIccColorGamut(primary.iccProfile);
+  const allXmp = primary.xmpStrings.join("\n");
+  const hasMotionPhoto =
+    allXmp.includes("GCamera:MotionPhoto") ||
+    allXmp.includes('Semantic="MotionPhoto"');
+
+  const mediaEnd = uhdr ? uhdr.gainMap.end : primary.end;
+  let videoSize: number | undefined;
+  if (hasMotionPhoto && bytes.length > mediaEnd) {
+    videoSize = bytes.length - mediaEnd;
+  }
+
+  return {
+    width: primary.width,
+    height: primary.height,
+    fileSize: bytes.length,
+    primarySize: primary.end - primary.start,
+    subsampling: primary.subsampling || "?",
+    gamut,
+    hasGainMap: Boolean(uhdr),
+    gainMap: uhdr
+      ? {
+          width: uhdr.gainMap.width,
+          height: uhdr.gainMap.height,
+          size: uhdr.gainMap.end - uhdr.gainMap.start,
+          subsampling: uhdr.gainMap.subsampling || "?",
+          targetPeakNits: Math.pow(2, uhdr.metadata.hdrCapacityMax) * 203.0,
+          hdrCapacityMaxStops: uhdr.metadata.hdrCapacityMax,
+          bytes: uhdr.gainMapBytes,
+        }
+      : undefined,
+    hasMotionPhoto,
+    videoSize,
+  };
 }
 
 /**

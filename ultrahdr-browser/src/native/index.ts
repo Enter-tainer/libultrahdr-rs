@@ -10,4 +10,7 @@ export {
   parseIso21496Metadata,
   encodeIso21496Metadata,
   muxUltraHdrJpeg,
+  inspectJpegSummary,
+  gamutLabel,
+  type JpegSummary,
 } from "./jpeg";
