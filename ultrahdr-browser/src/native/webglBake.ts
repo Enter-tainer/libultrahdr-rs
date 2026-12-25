@@ -1,6 +1,7 @@
 // Browser-native WebGL2 + createImageBitmap UltraHDR GainMap baker.
 // Uses the browser's native multi-threaded SIMD JPEG decoder (createImageBitmap)
-// and GPU shaders (WebGL2) to compute the GainMap in tens of milliseconds even for 30-60MP photos.
+// and a persistent WebGL2 context to compute the GainMap in tens of milliseconds
+// even for 30-60MP camera photos.
 
 import {
   type ColorGamut,
@@ -109,8 +110,8 @@ precision highp float;
 uniform sampler2D uHdrBase;
 uniform sampler2D uHdrGainMap;
 uniform sampler2D uSdrBase;
-uniform ivec2 uFullSize;
-uniform int uScale;
+uniform ivec2 uGmSize;
+uniform int uGmExact;
 uniform vec3 uSrcMin;
 uniform vec3 uSrcMax;
 uniform vec3 uSrcInvGamma;
@@ -138,29 +139,16 @@ float computeGainScalar(float sdrNits, float hdrNits) {
 
 void main() {
   ivec2 gmCoord = ivec2(gl_FragCoord.xy);
-  // Box-average scale x scale block of source pixels (matching libultrahdr sampling)
-  vec3 hdrBaseSum = vec3(0.0);
-  vec3 sdrBaseSum = vec3(0.0);
-  int count = 0;
-  int maxStep = min(uScale, 8);
-  int stride = max(1, uScale / maxStep);
-  for (int dy = 0; dy < uScale; dy += stride) {
-    int py = min(gmCoord.y * uScale + dy, uFullSize.y - 1);
-    for (int dx = 0; dx < uScale; dx += stride) {
-      int px = min(gmCoord.x * uScale + dx, uFullSize.x - 1);
-      hdrBaseSum += texelFetch(uHdrBase, ivec2(px, py), 0).rgb;
-      sdrBaseSum += texelFetch(uSdrBase, ivec2(px, py), 0).rgb;
-      count++;
-    }
-  }
-  float invCount = 1.0 / float(count);
-  vec3 hdrBaseGamma = hdrBaseSum * invCount;
-  vec3 sdrBaseGamma = sdrBaseSum * invCount;
+  vec3 hdrBaseGamma = texelFetch(uHdrBase, gmCoord, 0).rgb;
+  vec3 sdrBaseGamma = texelFetch(uSdrBase, gmCoord, 0).rgb;
 
-  // Bilinearly sample the source gainmap at the center of this scale x scale block
-  vec2 uv = (vec2(gmCoord) + 0.5) * float(uScale) / vec2(uFullSize);
-  uv = clamp(uv, vec2(0.0), vec2(1.0));
-  vec3 gmEncoded = texture(uHdrGainMap, uv).rgb;
+  vec3 gmEncoded;
+  if (uGmExact != 0) {
+    gmEncoded = texelFetch(uHdrGainMap, gmCoord, 0).rgb;
+  } else {
+    vec2 uv = (vec2(gmCoord) + 0.5) / vec2(uGmSize);
+    gmEncoded = texture(uHdrGainMap, uv).rgb;
+  }
 
   // Apply ISO 21496-1 inverse gain map to reconstruct full linear HDR (weight = 1.0)
   vec3 gmLin = pow(clamp(gmEncoded, vec3(0.0), vec3(1.0)), uSrcInvGamma);
@@ -282,6 +270,145 @@ function createProgram(
   return prog;
 }
 
+interface CachedGlState {
+  canvas: OffscreenCanvas;
+  gl: WebGL2RenderingContext;
+  maxTexSize: number;
+  hasFloat: boolean;
+  hasHalfFloat: boolean;
+  vao: WebGLVertexArrayObject;
+  fbo: WebGLFramebuffer;
+  prog1: WebGLProgram;
+  progReduce: WebGLProgram;
+  prog2: WebGLProgram;
+  u1: {
+    hdrBase: WebGLUniformLocation | null;
+    hdrGainMap: WebGLUniformLocation | null;
+    sdrBase: WebGLUniformLocation | null;
+    gmSize: WebGLUniformLocation | null;
+    gmExact: WebGLUniformLocation | null;
+    srcMin: WebGLUniformLocation | null;
+    srcMax: WebGLUniformLocation | null;
+    srcInvGamma: WebGLUniformLocation | null;
+    srcOffsetSdr: WebGLUniformLocation | null;
+    srcOffsetHdr: WebGLUniformLocation | null;
+    hdrToSdr: WebGLUniformLocation | null;
+    lumaWeights: WebGLUniformLocation | null;
+    multichannel: WebGLUniformLocation | null;
+  };
+  uReduce: {
+    minTex: WebGLUniformLocation | null;
+    maxTex: WebGLUniformLocation | null;
+    srcSize: WebGLUniformLocation | null;
+  };
+  u2: {
+    gainTex: WebGLUniformLocation | null;
+    height: WebGLUniformLocation | null;
+    minGain: WebGLUniformLocation | null;
+    maxGain: WebGLUniformLocation | null;
+  };
+}
+
+let cachedGl: CachedGlState | null = null;
+
+function getOrCreateGlState(gmW: number, gmH: number): CachedGlState {
+  if (cachedGl && !cachedGl.gl.isContextLost()) {
+    if (cachedGl.canvas.width !== gmW || cachedGl.canvas.height !== gmH) {
+      cachedGl.canvas.width = gmW;
+      cachedGl.canvas.height = gmH;
+    }
+    return cachedGl;
+  }
+
+  const canvas = new OffscreenCanvas(gmW, gmH);
+  const gl = canvas.getContext("webgl2", {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    preserveDrawingBuffer: true,
+    powerPreference: "high-performance",
+  });
+  if (!gl) {
+    throw new NativeBakeUnsupportedError("WebGL2 context unavailable");
+  }
+
+  const hasFloat = Boolean(gl.getExtension("EXT_color_buffer_float"));
+  const hasHalfFloat = Boolean(gl.getExtension("EXT_color_buffer_half_float"));
+  if (!hasFloat && !hasHalfFloat) {
+    throw new NativeBakeUnsupportedError(
+      "GPU lacks float render target support (EXT_color_buffer_float)",
+    );
+  }
+
+  const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+  const vao = gl.createVertexArray();
+  const fbo = gl.createFramebuffer();
+  if (!vao || !fbo) {
+    throw new Error("Failed to initialize WebGL2 VAO/FBO");
+  }
+
+  const prog1 = createProgram(gl, FULLSCREEN_VS, PASS1_FS);
+  const progReduce = createProgram(gl, FULLSCREEN_VS, REDUCE_FS);
+  const prog2 = createProgram(gl, FULLSCREEN_VS, PASS2_FS);
+
+  // Set constant texture unit uniforms once
+  gl.useProgram(prog1);
+  const u1 = {
+    hdrBase: gl.getUniformLocation(prog1, "uHdrBase"),
+    hdrGainMap: gl.getUniformLocation(prog1, "uHdrGainMap"),
+    sdrBase: gl.getUniformLocation(prog1, "uSdrBase"),
+    gmSize: gl.getUniformLocation(prog1, "uGmSize"),
+    gmExact: gl.getUniformLocation(prog1, "uGmExact"),
+    srcMin: gl.getUniformLocation(prog1, "uSrcMin"),
+    srcMax: gl.getUniformLocation(prog1, "uSrcMax"),
+    srcInvGamma: gl.getUniformLocation(prog1, "uSrcInvGamma"),
+    srcOffsetSdr: gl.getUniformLocation(prog1, "uSrcOffsetSdr"),
+    srcOffsetHdr: gl.getUniformLocation(prog1, "uSrcOffsetHdr"),
+    hdrToSdr: gl.getUniformLocation(prog1, "uHdrToSdr"),
+    lumaWeights: gl.getUniformLocation(prog1, "uLumaWeights"),
+    multichannel: gl.getUniformLocation(prog1, "uMultichannel"),
+  };
+  gl.uniform1i(u1.hdrBase, 0);
+  gl.uniform1i(u1.hdrGainMap, 1);
+  gl.uniform1i(u1.sdrBase, 2);
+
+  gl.useProgram(progReduce);
+  const uReduce = {
+    minTex: gl.getUniformLocation(progReduce, "uMinTex"),
+    maxTex: gl.getUniformLocation(progReduce, "uMaxTex"),
+    srcSize: gl.getUniformLocation(progReduce, "uSrcSize"),
+  };
+  gl.uniform1i(uReduce.minTex, 0);
+  gl.uniform1i(uReduce.maxTex, 1);
+
+  gl.useProgram(prog2);
+  const u2 = {
+    gainTex: gl.getUniformLocation(prog2, "uGainTex"),
+    height: gl.getUniformLocation(prog2, "uHeight"),
+    minGain: gl.getUniformLocation(prog2, "uMinGain"),
+    maxGain: gl.getUniformLocation(prog2, "uMaxGain"),
+  };
+  gl.uniform1i(u2.gainTex, 0);
+
+  cachedGl = {
+    canvas,
+    gl,
+    maxTexSize,
+    hasFloat,
+    hasHalfFloat,
+    vao,
+    fbo,
+    prog1,
+    progReduce,
+    prog2,
+    u1,
+    uReduce,
+    u2,
+  };
+  return cachedGl;
+}
+
 function createFloatTexture(
   gl: WebGL2RenderingContext,
   width: number,
@@ -383,69 +510,75 @@ export async function bakeUltraHdrNative(
   const gmW = Math.max(1, Math.floor(fullW / scale));
   const gmH = Math.max(1, Math.floor(fullH / scale));
 
-  // 2. Initialize WebGL2 context on an OffscreenCanvas sized to the output GainMap
-  const canvas = new OffscreenCanvas(gmW, gmH);
-  const gl = canvas.getContext("webgl2", {
-    alpha: false,
-    antialias: false,
-    depth: false,
-    stencil: false,
-    preserveDrawingBuffer: true,
-    powerPreference: "high-performance",
-  });
-  if (!gl) {
-    throw new NativeBakeUnsupportedError("WebGL2 context unavailable");
-  }
+  // 2. Acquire or reuse persistent WebGL2 context & compiled programs
+  const state = getOrCreateGlState(gmW, gmH);
+  const { gl, canvas } = state;
 
-  const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
-  if (fullW > maxTexSize || fullH > maxTexSize) {
+  if (gmW > state.maxTexSize || gmH > state.maxTexSize) {
     throw new NativeBakeUnsupportedError(
-      `Image ${fullW}x${fullH} exceeds GPU MAX_TEXTURE_SIZE (${maxTexSize})`,
+      `GainMap ${gmW}x${gmH} exceeds GPU MAX_TEXTURE_SIZE (${state.maxTexSize})`,
     );
   }
 
-  const extFloat = gl.getExtension("EXT_color_buffer_float");
-  const extHalfFloat = gl.getExtension("EXT_color_buffer_half_float");
-  if (!extFloat && !extHalfFloat) {
-    throw new NativeBakeUnsupportedError(
-      "GPU lacks float render target support (EXT_color_buffer_float)",
-    );
-  }
-  // Prefer RGBA32F; use RGBA16F when only half-float is available or GainMap exceeds 20MP
+  // Use RGBA16F when GainMap > 8MP (cuts VRAM & bandwidth in half; ~0.008 stop precision << 8-bit step)
   const floatInternalFormat =
-    extFloat && gmW * gmH <= 20_000_000 ? gl.RGBA32F : gl.RGBA16F;
+    state.hasFloat && gmW * gmH <= 8_000_000 ? gl.RGBA32F : gl.RGBA16F;
 
-  // 3. Parallel native JPEG decoding (EXIF stripped so orientation matches raw coded pixels)
+  // 3. Parallel native JPEG decoding.
+  // When scale > 1, decode directly to target GainMap size (gmW x gmH) via createImageBitmap
+  // so GPU texture upload drops 4x (360 MB -> 90 MB on 30MP) and 60MP photos fit inside 8192 textures.
   const tDec0 = performance.now();
-  const decodeOpts: ImageBitmapOptions = {
-    colorSpaceConversion: "none",
-    premultiplyAlpha: "none",
-  };
+  const baseDecodeOpts: ImageBitmapOptions =
+    scale > 1
+      ? {
+          colorSpaceConversion: "none",
+          premultiplyAlpha: "none",
+          resizeWidth: gmW,
+          resizeHeight: gmH,
+          resizeQuality: "low",
+        }
+      : {
+          colorSpaceConversion: "none",
+          premultiplyAlpha: "none",
+        };
+
+  const shouldResizeSrcGm = hdr.gainMap.width > gmW || hdr.gainMap.height > gmH;
+  const gmDecodeOpts: ImageBitmapOptions = shouldResizeSrcGm
+    ? {
+        colorSpaceConversion: "none",
+        premultiplyAlpha: "none",
+        resizeWidth: gmW,
+        resizeHeight: gmH,
+        resizeQuality: "low",
+      }
+    : {
+        colorSpaceConversion: "none",
+        premultiplyAlpha: "none",
+      };
+
   const [hdrBaseBmp, hdrGmBmp, sdrBaseBmp] = await Promise.all([
     createImageBitmap(
       createDecodeBlobWithoutExif(hdr.primaryBytes, hdr.primary),
-      decodeOpts,
+      baseDecodeOpts,
     ),
     createImageBitmap(
       createDecodeBlobWithoutExif(hdr.gainMapBytes, hdr.gainMap),
-      decodeOpts,
+      gmDecodeOpts,
     ),
     createImageBitmap(
       createDecodeBlobWithoutExif(sdrBytes, sdrParsed),
-      decodeOpts,
+      baseDecodeOpts,
     ),
   ]);
   const tDec1 = performance.now();
 
   const textures: WebGLTexture[] = [];
-  const fbos: WebGLFramebuffer[] = [];
-  const programs: WebGLProgram[] = [];
-  let vao: WebGLVertexArrayObject | null = null;
 
   try {
     // 4. Upload decoded images to GPU textures
+    const gmExact = hdrGmBmp.width === gmW && hdrGmBmp.height === gmH;
     const hdrBaseTex = uploadBitmapTexture(gl, hdrBaseBmp, false);
-    const hdrGmTex = uploadBitmapTexture(gl, hdrGmBmp, true);
+    const hdrGmTex = uploadBitmapTexture(gl, hdrGmBmp, !gmExact);
     const sdrBaseTex = uploadBitmapTexture(gl, sdrBaseBmp, false);
     textures.push(hdrBaseTex, hdrGmTex, sdrBaseTex);
 
@@ -453,28 +586,25 @@ export async function bakeUltraHdrNative(
     hdrGmBmp.close();
     sdrBaseBmp.close();
 
-    vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-
-    const prog1 = createProgram(gl, FULLSCREEN_VS, PASS1_FS);
-    const progReduce = createProgram(gl, FULLSCREEN_VS, REDUCE_FS);
-    const prog2 = createProgram(gl, FULLSCREEN_VS, PASS2_FS);
-    programs.push(prog1, progReduce, prog2);
+    gl.bindVertexArray(state.vao);
 
     // 5. Pass 1: compute per-pixel log2 gain into gainTex
     const gainTex = createFloatTexture(gl, gmW, gmH, floatInternalFormat);
     textures.push(gainTex);
 
-    const fbo = gl.createFramebuffer();
-    if (!fbo) throw new Error("Failed to create framebuffer");
-    fbos.push(fbo);
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
     gl.framebufferTexture2D(
       gl.FRAMEBUFFER,
       gl.COLOR_ATTACHMENT0,
       gl.TEXTURE_2D,
       gainTex,
+      0,
+    );
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT1,
+      gl.TEXTURE_2D,
+      null,
       0,
     );
     gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
@@ -483,60 +613,37 @@ export async function bakeUltraHdrNative(
     }
 
     gl.viewport(0, 0, gmW, gmH);
-    gl.useProgram(prog1);
+    gl.useProgram(state.prog1);
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, hdrBaseTex);
-    gl.uniform1i(gl.getUniformLocation(prog1, "uHdrBase"), 0);
-
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, hdrGmTex);
-    gl.uniform1i(gl.getUniformLocation(prog1, "uHdrGainMap"), 1);
-
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, sdrBaseTex);
-    gl.uniform1i(gl.getUniformLocation(prog1, "uSdrBase"), 2);
 
-    gl.uniform2i(gl.getUniformLocation(prog1, "uFullSize"), fullW, fullH);
-    gl.uniform1i(gl.getUniformLocation(prog1, "uScale"), scale);
-    gl.uniform3fv(
-      gl.getUniformLocation(prog1, "uSrcMin"),
-      hdr.metadata.gainMapMin,
-    );
-    gl.uniform3fv(
-      gl.getUniformLocation(prog1, "uSrcMax"),
-      hdr.metadata.gainMapMax,
-    );
-    gl.uniform3fv(gl.getUniformLocation(prog1, "uSrcInvGamma"), [
+    gl.uniform2i(state.u1.gmSize, gmW, gmH);
+    gl.uniform1i(state.u1.gmExact, gmExact ? 1 : 0);
+    gl.uniform3fv(state.u1.srcMin, hdr.metadata.gainMapMin);
+    gl.uniform3fv(state.u1.srcMax, hdr.metadata.gainMapMax);
+    gl.uniform3fv(state.u1.srcInvGamma, [
       1 / hdr.metadata.gamma[0],
       1 / hdr.metadata.gamma[1],
       1 / hdr.metadata.gamma[2],
     ]);
-    gl.uniform3fv(
-      gl.getUniformLocation(prog1, "uSrcOffsetSdr"),
-      hdr.metadata.offsetSdr,
-    );
-    gl.uniform3fv(
-      gl.getUniformLocation(prog1, "uSrcOffsetHdr"),
-      hdr.metadata.offsetHdr,
-    );
+    gl.uniform3fv(state.u1.srcOffsetSdr, hdr.metadata.offsetSdr);
+    gl.uniform3fv(state.u1.srcOffsetHdr, hdr.metadata.offsetHdr);
     gl.uniformMatrix3fv(
-      gl.getUniformLocation(prog1, "uHdrToSdr"),
+      state.u1.hdrToSdr,
       false,
       toColumnMajorMat3(gamutMatrixRowMajor(hdrGamut, sdrGamut)),
     );
-    gl.uniform3fv(
-      gl.getUniformLocation(prog1, "uLumaWeights"),
-      luminanceWeights(sdrGamut),
-    );
-    gl.uniform1i(
-      gl.getUniformLocation(prog1, "uMultichannel"),
-      opts.multichannel ? 1 : 0,
-    );
+    gl.uniform3fv(state.u1.lumaWeights, luminanceWeights(sdrGamut));
+    gl.uniform1i(state.u1.multichannel, opts.multichannel ? 1 : 0);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Free large input textures immediately before reduction
+    // Free input textures immediately before reduction
     gl.deleteTexture(hdrBaseTex);
     gl.deleteTexture(hdrGmTex);
     gl.deleteTexture(sdrBaseTex);
@@ -546,9 +653,8 @@ export async function bakeUltraHdrNative(
     let curMaxTex = gainTex;
     let curW = gmW;
     let curH = gmH;
-    const reduceTextures: WebGLTexture[] = [];
 
-    gl.useProgram(progReduce);
+    gl.useProgram(state.progReduce);
     while (curW > 1 || curH > 1) {
       const nextW = Math.max(1, Math.ceil(curW / 4));
       const nextH = Math.max(1, Math.ceil(curH / 4));
@@ -564,7 +670,6 @@ export async function bakeUltraHdrNative(
         nextH,
         floatInternalFormat,
       );
-      reduceTextures.push(nextMinTex, nextMaxTex);
       textures.push(nextMinTex, nextMaxTex);
 
       gl.framebufferTexture2D(
@@ -586,13 +691,9 @@ export async function bakeUltraHdrNative(
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, curMinTex);
-      gl.uniform1i(gl.getUniformLocation(progReduce, "uMinTex"), 0);
-
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, curMaxTex);
-      gl.uniform1i(gl.getUniformLocation(progReduce, "uMaxTex"), 1);
-
-      gl.uniform2i(gl.getUniformLocation(progReduce, "uSrcSize"), curW, curH);
+      gl.uniform2i(state.uReduce.srcSize, curW, curH);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       curMinTex = nextMinTex;
@@ -647,23 +748,12 @@ export async function bakeUltraHdrNative(
     // 7. Pass 2: render quantized 8-bit GainMap to the OffscreenCanvas default framebuffer
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, gmW, gmH);
-    gl.useProgram(prog2);
+    gl.useProgram(state.prog2);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, gainTex);
-    gl.uniform1i(gl.getUniformLocation(prog2, "uGainTex"), 0);
-    gl.uniform1i(gl.getUniformLocation(prog2, "uHeight"), gmH);
-    gl.uniform3f(
-      gl.getUniformLocation(prog2, "uMinGain"),
-      minLog2,
-      minLog2,
-      minLog2,
-    );
-    gl.uniform3f(
-      gl.getUniformLocation(prog2, "uMaxGain"),
-      maxLog2,
-      maxLog2,
-      maxLog2,
-    );
+    gl.uniform1i(state.u2.height, gmH);
+    gl.uniform3f(state.u2.minGain, minLog2, minLog2, minLog2);
+    gl.uniform3f(state.u2.maxGain, maxLog2, maxLog2, maxLog2);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.finish();
 
@@ -718,9 +808,22 @@ export async function bakeUltraHdrNative(
     hdrGmBmp.close();
     sdrBaseBmp.close();
     for (const tex of textures) gl.deleteTexture(tex);
-    for (const f of fbos) gl.deleteFramebuffer(f);
-    for (const p of programs) gl.deleteProgram(p);
-    if (vao) gl.deleteVertexArray(vao);
-    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    // Detach FBO attachments so freed textures are released immediately
+    gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      null,
+      0,
+    );
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT1,
+      gl.TEXTURE_2D,
+      null,
+      0,
+    );
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 }
