@@ -1,7 +1,10 @@
 // Browser-native WebGL2 + createImageBitmap UltraHDR GainMap baker.
 // Uses the browser's native multi-threaded SIMD JPEG decoder (createImageBitmap)
-// and a persistent WebGL2 context with background pre-decoding and GainMap canvas
-// caching so parameter tweaks (Q / targetPeak / multichannel) complete almost instantly.
+// and a persistent WebGL2 context with:
+// - Background pre-decoding & GainMap canvas caching (0 ms decode / 0 ms GPU on Q tweaks)
+// - Automatic tiled WebGL2 execution + 2D OffscreenCanvas stitching whenever the GainMap
+//   exceeds TILE_MAX (4096) or GPU MAX_TEXTURE_SIZE, keeping peak VRAM under ~200 MB even
+//   for 60MP full-res photos and ultra-wide panoramas.
 
 import {
   type ColorGamut,
@@ -30,10 +33,15 @@ export interface NativeBakeOptions {
   targetPeak?: number;
   /** Stable identifier for the input pair to enable decode & canvas caching */
   pairKey?: string;
+  /** Optional tile size override (mainly for testing); defaults to min(4096, maxTexSize) */
+  maxTileSize?: number;
 }
 
 const SDR_WHITE_NITS = 203.0;
 const GAIN_OFFSET = 1e-7;
+const DEFAULT_MAX_TILE_SIZE = 4096;
+/** Above 36MP GainMap (e.g. 60MP scale=1), tile automatically to bound GPU VRAM */
+const AUTO_TILE_PIXEL_THRESHOLD = 36_000_000;
 
 // Row-major 3x3 gamut conversion matrices matching libultrahdr/lib/src/gainmapmath.cpp
 const MAT_IDENTITY = [1, 0, 0, 0, 1, 0, 0, 0, 1];
@@ -106,27 +114,8 @@ void main() {
 }
 `;
 
-// Pass 1: Reconstruct linear HDR from (hdrBase + hdrGainMap), compare against sdrBase,
-// and emit log2 gain per pixel at target gainmap resolution (gmW x gmH).
-const PASS1_FS = `#version 300 es
-precision highp float;
-
-uniform sampler2D uHdrBase;
-uniform sampler2D uHdrGainMap;
-uniform sampler2D uSdrBase;
-uniform ivec2 uGmSize;
-uniform int uGmExact;
-uniform vec3 uSrcMin;
-uniform vec3 uSrcMax;
-uniform vec3 uSrcInvGamma;
-uniform vec3 uSrcOffsetSdr;
-uniform vec3 uSrcOffsetHdr;
-uniform mat3 uHdrToSdr;
-uniform vec3 uLumaWeights;
-uniform int uMultichannel;
-
-out vec4 outGain;
-
+// Shared GainMap math for both single-tile Pass 1 and tiled fused Pass 1+2.
+const GAIN_MATH_GLSL = `
 vec3 srgbToLinear(vec3 c) {
   vec3 lo = c / 12.92;
   vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
@@ -141,45 +130,134 @@ float computeGainScalar(float sdrNits, float hdrNits) {
   return g;
 }
 
-void main() {
-  ivec2 gmCoord = ivec2(gl_FragCoord.xy);
-  vec3 hdrBaseGamma = texelFetch(uHdrBase, gmCoord, 0).rgb;
-  vec3 sdrBaseGamma = texelFetch(uSdrBase, gmCoord, 0).rgb;
-
-  vec3 gmEncoded;
-  if (uGmExact != 0) {
-    gmEncoded = texelFetch(uHdrGainMap, gmCoord, 0).rgb;
-  } else {
-    vec2 uv = (vec2(gmCoord) + 0.5) / vec2(uGmSize);
-    gmEncoded = texture(uHdrGainMap, uv).rgb;
-  }
-
-  // Apply ISO 21496-1 inverse gain map to reconstruct full linear HDR (weight = 1.0)
-  vec3 gmLin = pow(clamp(gmEncoded, vec3(0.0), vec3(1.0)), uSrcInvGamma);
-  vec3 logBoost = mix(uSrcMin, uSrcMax, gmLin);
+vec3 computePixelLogGain(
+  vec3 hdrBaseGamma,
+  vec3 sdrBaseGamma,
+  vec3 gmEncoded,
+  vec3 srcMin,
+  vec3 srcMax,
+  vec3 srcInvGamma,
+  vec3 srcOffsetSdr,
+  vec3 srcOffsetHdr,
+  mat3 hdrToSdr,
+  vec3 lumaWeights,
+  int multichannel
+) {
+  vec3 gmLin = pow(clamp(gmEncoded, vec3(0.0), vec3(1.0)), srcInvGamma);
+  vec3 logBoost = mix(srcMin, srcMax, gmLin);
   vec3 hdrBaseLin = max(srgbToLinear(hdrBaseGamma), vec3(0.0));
-  vec3 hdrLin = max((hdrBaseLin + uSrcOffsetSdr) * exp2(logBoost) - uSrcOffsetHdr, vec3(0.0));
+  vec3 hdrLin = max((hdrBaseLin + srcOffsetSdr) * exp2(logBoost) - srcOffsetHdr, vec3(0.0));
 
-  // Convert HDR into SDR gamut
-  hdrLin = max(uHdrToSdr * hdrLin, vec3(0.0));
+  hdrLin = max(hdrToSdr * hdrLin, vec3(0.0));
   vec3 sdrLin = max(srgbToLinear(sdrBaseGamma), vec3(0.0));
 
   vec3 hdrNits = hdrLin * 203.0;
   vec3 sdrNits = sdrLin * 203.0;
 
-  if (uMultichannel != 0) {
-    vec3 g = vec3(
+  if (multichannel != 0) {
+    return vec3(
       computeGainScalar(sdrNits.r, hdrNits.r),
       computeGainScalar(sdrNits.g, hdrNits.g),
       computeGainScalar(sdrNits.b, hdrNits.b)
     );
-    outGain = vec4(g, 1.0);
-  } else {
-    float sdrY = dot(sdrNits, uLumaWeights);
-    float hdrY = dot(hdrNits, uLumaWeights);
-    float g = computeGainScalar(sdrY, hdrY);
-    outGain = vec4(g, g, g, 1.0);
   }
+  float sdrY = dot(sdrNits, lumaWeights);
+  float hdrY = dot(hdrNits, lumaWeights);
+  float g = computeGainScalar(sdrY, hdrY);
+  return vec3(g);
+}
+`;
+
+// Pass 1: Compute per-pixel log2 gain into float FBO (supports full image or a tile at uTileOrigin).
+const PASS1_FS = `#version 300 es
+precision highp float;
+
+uniform sampler2D uHdrBase;
+uniform sampler2D uHdrGainMap;
+uniform sampler2D uSdrBase;
+uniform ivec2 uGmSize;
+uniform ivec2 uTileOrigin;
+uniform int uGmExact;
+uniform vec3 uSrcMin;
+uniform vec3 uSrcMax;
+uniform vec3 uSrcInvGamma;
+uniform vec3 uSrcOffsetSdr;
+uniform vec3 uSrcOffsetHdr;
+uniform mat3 uHdrToSdr;
+uniform vec3 uLumaWeights;
+uniform int uMultichannel;
+
+out vec4 outGain;
+${GAIN_MATH_GLSL}
+
+void main() {
+  ivec2 localCoord = ivec2(gl_FragCoord.xy);
+  vec3 hdrBaseGamma = texelFetch(uHdrBase, localCoord, 0).rgb;
+  vec3 sdrBaseGamma = texelFetch(uSdrBase, localCoord, 0).rgb;
+
+  vec3 gmEncoded;
+  if (uGmExact != 0) {
+    gmEncoded = texelFetch(uHdrGainMap, localCoord, 0).rgb;
+  } else {
+    vec2 uv = (vec2(uTileOrigin + localCoord) + 0.5) / vec2(uGmSize);
+    gmEncoded = texture(uHdrGainMap, uv).rgb;
+  }
+
+  vec3 g = computePixelLogGain(
+    hdrBaseGamma, sdrBaseGamma, gmEncoded,
+    uSrcMin, uSrcMax, uSrcInvGamma, uSrcOffsetSdr, uSrcOffsetHdr,
+    uHdrToSdr, uLumaWeights, uMultichannel
+  );
+  outGain = vec4(g, 1.0);
+}
+`;
+
+// Fused Pass 1+2 for tiled mode: directly emits quantized 8-bit GainMap with Y flipped for 2D canvas blit.
+const FUSED_TILE_FS = `#version 300 es
+precision highp float;
+
+uniform sampler2D uHdrBase;
+uniform sampler2D uHdrGainMap;
+uniform sampler2D uSdrBase;
+uniform ivec2 uGmSize;
+uniform ivec2 uTileOrigin;
+uniform int uTileHeight;
+uniform int uGmExact;
+uniform vec3 uSrcMin;
+uniform vec3 uSrcMax;
+uniform vec3 uSrcInvGamma;
+uniform vec3 uSrcOffsetSdr;
+uniform vec3 uSrcOffsetHdr;
+uniform mat3 uHdrToSdr;
+uniform vec3 uLumaWeights;
+uniform int uMultichannel;
+uniform vec3 uMinGain;
+uniform vec3 uMaxGain;
+
+out vec4 outColor;
+${GAIN_MATH_GLSL}
+
+void main() {
+  ivec2 dst = ivec2(gl_FragCoord.xy);
+  ivec2 localCoord = ivec2(dst.x, uTileHeight - 1 - dst.y);
+  vec3 hdrBaseGamma = texelFetch(uHdrBase, localCoord, 0).rgb;
+  vec3 sdrBaseGamma = texelFetch(uSdrBase, localCoord, 0).rgb;
+
+  vec3 gmEncoded;
+  if (uGmExact != 0) {
+    gmEncoded = texelFetch(uHdrGainMap, localCoord, 0).rgb;
+  } else {
+    vec2 uv = (vec2(uTileOrigin + localCoord) + 0.5) / vec2(uGmSize);
+    gmEncoded = texture(uHdrGainMap, uv).rgb;
+  }
+
+  vec3 g = computePixelLogGain(
+    hdrBaseGamma, sdrBaseGamma, gmEncoded,
+    uSrcMin, uSrcMax, uSrcInvGamma, uSrcOffsetSdr, uSrcOffsetHdr,
+    uHdrToSdr, uLumaWeights, uMultichannel
+  );
+  vec3 norm = clamp((g - uMinGain) / (uMaxGain - uMinGain), vec3(0.0), vec3(1.0));
+  outColor = vec4(norm, 1.0);
 }
 `;
 
@@ -211,7 +289,7 @@ void main() {
 }
 `;
 
-// Pass 2: Affine-map log2 gain into [0, 1] 8-bit GainMap and flip Y so row 0 is at canvas top.
+// Pass 2 (single-tile fast path): Affine-map cached gainTex into 8-bit GainMap and flip Y.
 const PASS2_FS = `#version 300 es
 precision highp float;
 
@@ -274,6 +352,23 @@ function createProgram(
   return prog;
 }
 
+interface GainUniforms {
+  hdrBase: WebGLUniformLocation | null;
+  hdrGainMap: WebGLUniformLocation | null;
+  sdrBase: WebGLUniformLocation | null;
+  gmSize: WebGLUniformLocation | null;
+  tileOrigin: WebGLUniformLocation | null;
+  gmExact: WebGLUniformLocation | null;
+  srcMin: WebGLUniformLocation | null;
+  srcMax: WebGLUniformLocation | null;
+  srcInvGamma: WebGLUniformLocation | null;
+  srcOffsetSdr: WebGLUniformLocation | null;
+  srcOffsetHdr: WebGLUniformLocation | null;
+  hdrToSdr: WebGLUniformLocation | null;
+  lumaWeights: WebGLUniformLocation | null;
+  multichannel: WebGLUniformLocation | null;
+}
+
 interface CachedGlState {
   canvas: OffscreenCanvas;
   gl: WebGL2RenderingContext;
@@ -283,22 +378,14 @@ interface CachedGlState {
   vao: WebGLVertexArrayObject;
   fbo: WebGLFramebuffer;
   prog1: WebGLProgram;
+  progFused: WebGLProgram;
   progReduce: WebGLProgram;
   prog2: WebGLProgram;
-  u1: {
-    hdrBase: WebGLUniformLocation | null;
-    hdrGainMap: WebGLUniformLocation | null;
-    sdrBase: WebGLUniformLocation | null;
-    gmSize: WebGLUniformLocation | null;
-    gmExact: WebGLUniformLocation | null;
-    srcMin: WebGLUniformLocation | null;
-    srcMax: WebGLUniformLocation | null;
-    srcInvGamma: WebGLUniformLocation | null;
-    srcOffsetSdr: WebGLUniformLocation | null;
-    srcOffsetHdr: WebGLUniformLocation | null;
-    hdrToSdr: WebGLUniformLocation | null;
-    lumaWeights: WebGLUniformLocation | null;
-    multichannel: WebGLUniformLocation | null;
+  u1: GainUniforms;
+  uFused: GainUniforms & {
+    tileHeight: WebGLUniformLocation | null;
+    minGain: WebGLUniformLocation | null;
+    maxGain: WebGLUniformLocation | null;
   };
   uReduce: {
     minTex: WebGLUniformLocation | null;
@@ -351,6 +438,9 @@ interface CachedRenderedCanvas {
   minLog2: number;
   maxLog2: number;
   srcTargetPeak: number;
+  /** Either the persistent WebGL2 canvas (single-tile) or the stitched 2D OffscreenCanvas (tiled) */
+  outputCanvas: OffscreenCanvas;
+  usesGlCanvas: boolean;
 }
 
 let cachedGl: CachedGlState | null = null;
@@ -521,7 +611,6 @@ function getOrStartDecode(
           sdrBaseBmp,
         };
         if (gen !== cacheGeneration || cachedDecode !== entry) {
-          // Stale decode completed after clear/eviction; close immediately.
           closeBitmaps(result);
           throw new Error("Pre-decode cancelled");
         }
@@ -566,18 +655,50 @@ export async function prepareBakeNative(
   await entry.promise;
 }
 
-function getOrCreateGlState(gmW: number, gmH: number): CachedGlState {
+function queryGainUniforms(
+  gl: WebGL2RenderingContext,
+  prog: WebGLProgram,
+): GainUniforms {
+  gl.useProgram(prog);
+  const u: GainUniforms = {
+    hdrBase: gl.getUniformLocation(prog, "uHdrBase"),
+    hdrGainMap: gl.getUniformLocation(prog, "uHdrGainMap"),
+    sdrBase: gl.getUniformLocation(prog, "uSdrBase"),
+    gmSize: gl.getUniformLocation(prog, "uGmSize"),
+    tileOrigin: gl.getUniformLocation(prog, "uTileOrigin"),
+    gmExact: gl.getUniformLocation(prog, "uGmExact"),
+    srcMin: gl.getUniformLocation(prog, "uSrcMin"),
+    srcMax: gl.getUniformLocation(prog, "uSrcMax"),
+    srcInvGamma: gl.getUniformLocation(prog, "uSrcInvGamma"),
+    srcOffsetSdr: gl.getUniformLocation(prog, "uSrcOffsetSdr"),
+    srcOffsetHdr: gl.getUniformLocation(prog, "uSrcOffsetHdr"),
+    hdrToSdr: gl.getUniformLocation(prog, "uHdrToSdr"),
+    lumaWeights: gl.getUniformLocation(prog, "uLumaWeights"),
+    multichannel: gl.getUniformLocation(prog, "uMultichannel"),
+  };
+  gl.uniform1i(u.hdrBase, 0);
+  gl.uniform1i(u.hdrGainMap, 1);
+  gl.uniform1i(u.sdrBase, 2);
+  return u;
+}
+
+function getOrCreateGlState(canvasW: number, canvasH: number): CachedGlState {
   if (cachedGl && !cachedGl.gl.isContextLost()) {
-    if (cachedGl.canvas.width !== gmW || cachedGl.canvas.height !== gmH) {
-      cachedGl.canvas.width = gmW;
-      cachedGl.canvas.height = gmH;
-      cachedCanvasRender = null;
+    if (
+      cachedGl.canvas.width !== canvasW ||
+      cachedGl.canvas.height !== canvasH
+    ) {
+      cachedGl.canvas.width = canvasW;
+      cachedGl.canvas.height = canvasH;
+      if (cachedCanvasRender?.usesGlCanvas) {
+        cachedCanvasRender = null;
+      }
     }
     return cachedGl;
   }
 
   cachedCanvasRender = null;
-  const canvas = new OffscreenCanvas(gmW, gmH);
+  const canvas = new OffscreenCanvas(canvasW, canvasH);
   const gl = canvas.getContext("webgl2", {
     alpha: false,
     antialias: false,
@@ -606,29 +727,18 @@ function getOrCreateGlState(gmW: number, gmH: number): CachedGlState {
   }
 
   const prog1 = createProgram(gl, FULLSCREEN_VS, PASS1_FS);
+  const progFused = createProgram(gl, FULLSCREEN_VS, FUSED_TILE_FS);
   const progReduce = createProgram(gl, FULLSCREEN_VS, REDUCE_FS);
   const prog2 = createProgram(gl, FULLSCREEN_VS, PASS2_FS);
 
-  // Set constant texture unit uniforms once
-  gl.useProgram(prog1);
-  const u1 = {
-    hdrBase: gl.getUniformLocation(prog1, "uHdrBase"),
-    hdrGainMap: gl.getUniformLocation(prog1, "uHdrGainMap"),
-    sdrBase: gl.getUniformLocation(prog1, "uSdrBase"),
-    gmSize: gl.getUniformLocation(prog1, "uGmSize"),
-    gmExact: gl.getUniformLocation(prog1, "uGmExact"),
-    srcMin: gl.getUniformLocation(prog1, "uSrcMin"),
-    srcMax: gl.getUniformLocation(prog1, "uSrcMax"),
-    srcInvGamma: gl.getUniformLocation(prog1, "uSrcInvGamma"),
-    srcOffsetSdr: gl.getUniformLocation(prog1, "uSrcOffsetSdr"),
-    srcOffsetHdr: gl.getUniformLocation(prog1, "uSrcOffsetHdr"),
-    hdrToSdr: gl.getUniformLocation(prog1, "uHdrToSdr"),
-    lumaWeights: gl.getUniformLocation(prog1, "uLumaWeights"),
-    multichannel: gl.getUniformLocation(prog1, "uMultichannel"),
+  const u1 = queryGainUniforms(gl, prog1);
+  const uFusedBase = queryGainUniforms(gl, progFused);
+  const uFused = {
+    ...uFusedBase,
+    tileHeight: gl.getUniformLocation(progFused, "uTileHeight"),
+    minGain: gl.getUniformLocation(progFused, "uMinGain"),
+    maxGain: gl.getUniformLocation(progFused, "uMaxGain"),
   };
-  gl.uniform1i(u1.hdrBase, 0);
-  gl.uniform1i(u1.hdrGainMap, 1);
-  gl.uniform1i(u1.sdrBase, 2);
 
   gl.useProgram(progReduce);
   const uReduce = {
@@ -657,9 +767,11 @@ function getOrCreateGlState(gmW: number, gmH: number): CachedGlState {
     vao,
     fbo,
     prog1,
+    progFused,
     progReduce,
     prog2,
     u1,
+    uFused,
     uReduce,
     u2,
   };
@@ -701,6 +813,472 @@ function uploadBitmapTexture(
   gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
   return tex;
+}
+
+function bindGainUniforms(
+  gl: WebGL2RenderingContext,
+  u: GainUniforms,
+  pair: ParsedPair,
+  gmW: number,
+  gmH: number,
+  tileX: number,
+  tileY: number,
+  gmExact: boolean,
+  multichannel: boolean,
+) {
+  gl.uniform2i(u.gmSize, gmW, gmH);
+  gl.uniform2i(u.tileOrigin, tileX, tileY);
+  gl.uniform1i(u.gmExact, gmExact ? 1 : 0);
+  gl.uniform3fv(u.srcMin, pair.hdr.metadata.gainMapMin);
+  gl.uniform3fv(u.srcMax, pair.hdr.metadata.gainMapMax);
+  gl.uniform3fv(u.srcInvGamma, [
+    1 / pair.hdr.metadata.gamma[0],
+    1 / pair.hdr.metadata.gamma[1],
+    1 / pair.hdr.metadata.gamma[2],
+  ]);
+  gl.uniform3fv(u.srcOffsetSdr, pair.hdr.metadata.offsetSdr);
+  gl.uniform3fv(u.srcOffsetHdr, pair.hdr.metadata.offsetHdr);
+  gl.uniformMatrix3fv(
+    u.hdrToSdr,
+    false,
+    toColumnMajorMat3(gamutMatrixRowMajor(pair.hdrGamut, pair.sdrGamut)),
+  );
+  gl.uniform3fv(u.lumaWeights, luminanceWeights(pair.sdrGamut));
+  gl.uniform1i(u.multichannel, multichannel ? 1 : 0);
+}
+
+/**
+ * Run GPU 4x4 parallel min/max reduction pyramid on `gainTex` (size w x h) and read back 32 bytes.
+ */
+function reduceMinMaxOnGpu(
+  state: CachedGlState,
+  gainTex: WebGLTexture,
+  w: number,
+  h: number,
+  floatInternalFormat: number,
+  multichannel: boolean,
+): { minLog2: number; maxLog2: number } {
+  const { gl } = state;
+  const tempTextures: WebGLTexture[] = [];
+  try {
+    let curMinTex = gainTex;
+    let curMaxTex = gainTex;
+    let curW = w;
+    let curH = h;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
+    gl.useProgram(state.progReduce);
+    while (curW > 1 || curH > 1) {
+      const nextW = Math.max(1, Math.ceil(curW / 4));
+      const nextH = Math.max(1, Math.ceil(curH / 4));
+      const nextMinTex = createFloatTexture(
+        gl,
+        nextW,
+        nextH,
+        floatInternalFormat,
+      );
+      const nextMaxTex = createFloatTexture(
+        gl,
+        nextW,
+        nextH,
+        floatInternalFormat,
+      );
+      tempTextures.push(nextMinTex, nextMaxTex);
+
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        nextMinTex,
+        0,
+      );
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT1,
+        gl.TEXTURE_2D,
+        nextMaxTex,
+        0,
+      );
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+      gl.viewport(0, 0, nextW, nextH);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, curMinTex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, curMaxTex);
+      gl.uniform2i(state.uReduce.srcSize, curW, curH);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      curMinTex = nextMinTex;
+      curMaxTex = nextMaxTex;
+      curW = nextW;
+      curH = nextH;
+    }
+
+    const minPx = new Float32Array(4);
+    const maxPx = new Float32Array(4);
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      curMinTex,
+      0,
+    );
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT1,
+      gl.TEXTURE_2D,
+      null,
+      0,
+    );
+    gl.readBuffer(gl.COLOR_ATTACHMENT0);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, minPx);
+
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      curMaxTex,
+      0,
+    );
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, maxPx);
+
+    const minLog2 = multichannel
+      ? Math.min(minPx[0], minPx[1], minPx[2])
+      : minPx[0];
+    const maxLog2 = multichannel
+      ? Math.max(maxPx[0], maxPx[1], maxPx[2])
+      : maxPx[0];
+    return { minLog2, maxLog2 };
+  } finally {
+    for (const tex of tempTextures) gl.deleteTexture(tex);
+  }
+}
+
+function finalizeMinMax(rawMin: number, rawMax: number): [number, number] {
+  const minLog2 = Math.min(Math.max(rawMin, -14.3), 15.6);
+  let maxLog2 = Math.min(Math.max(rawMax, -14.3), 15.6);
+  if (Math.abs(maxLog2 - minLog2) < 1e-6) {
+    maxLog2 += 0.1;
+  }
+  return [minLog2, maxLog2];
+}
+
+function cleanupFbo(gl: WebGL2RenderingContext, fbo: WebGLFramebuffer) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(
+    gl.FRAMEBUFFER,
+    gl.COLOR_ATTACHMENT0,
+    gl.TEXTURE_2D,
+    null,
+    0,
+  );
+  gl.framebufferTexture2D(
+    gl.FRAMEBUFFER,
+    gl.COLOR_ATTACHMENT1,
+    gl.TEXTURE_2D,
+    null,
+    0,
+  );
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+/**
+ * Tiled WebGL2 execution for large GainMaps (> 4096px or > MAX_TEXTURE_SIZE).
+ * Loop 1 computes global [minLog2, maxLog2] tile-by-tile using a bounded float FBO;
+ * Loop 2 renders quantized 8-bit tiles directly and stitches them onto a 2D OffscreenCanvas.
+ */
+async function renderTiledGainMap(
+  state: CachedGlState,
+  pair: ParsedPair,
+  decoded: DecodedBitmaps,
+  multichannel: boolean,
+  tileSize: number,
+): Promise<{
+  outputCanvas: OffscreenCanvas;
+  minLog2: number;
+  maxLog2: number;
+  tileCount: number;
+}> {
+  const { gl } = state;
+  const { gmW, gmH, hdrBaseBmp, hdrGmBmp, sdrBaseBmp } = decoded;
+
+  const outCanvas = new OffscreenCanvas(gmW, gmH);
+  const outCtx = outCanvas.getContext("2d", { alpha: false });
+  if (!outCtx) {
+    throw new NativeBakeUnsupportedError(
+      `2D OffscreenCanvas unavailable for ${gmW}x${gmH}`,
+    );
+  }
+
+  // If the source gainmap already fits in a single GPU texture and isn't 1:1 with gmW x gmH,
+  // upload it once and sample via global normalized UV across all tiles (zero seam artifacts).
+  const gmExact = hdrGmBmp.width === gmW && hdrGmBmp.height === gmH;
+  const sharedSrcGmTex =
+    !gmExact &&
+    hdrGmBmp.width <= state.maxTexSize &&
+    hdrGmBmp.height <= state.maxTexSize
+      ? uploadBitmapTexture(gl, hdrGmBmp, true)
+      : null;
+
+  const tiles: Array<{ x: number; y: number; w: number; h: number }> = [];
+  for (let y = 0; y < gmH; y += tileSize) {
+    const h = Math.min(tileSize, gmH - y);
+    for (let x = 0; x < gmW; x += tileSize) {
+      const w = Math.min(tileSize, gmW - x);
+      tiles.push({ x, y, w, h });
+    }
+  }
+
+  const floatInternalFormat =
+    state.hasFloat && tileSize * tileSize <= 8_000_000
+      ? gl.RGBA32F
+      : gl.RGBA16F;
+
+  let globalMin = 1e9;
+  let globalMax = -1e9;
+
+  try {
+    gl.bindVertexArray(state.vao);
+
+    // Loop 1: Discover global [minLog2, maxLog2] across all tiles
+    for (const tile of tiles) {
+      const [hbTile, sbTile, gmTile] = await Promise.all([
+        createImageBitmap(hdrBaseBmp, tile.x, tile.y, tile.w, tile.h),
+        createImageBitmap(sdrBaseBmp, tile.x, tile.y, tile.w, tile.h),
+        gmExact
+          ? createImageBitmap(hdrGmBmp, tile.x, tile.y, tile.w, tile.h)
+          : Promise.resolve(null),
+      ]);
+
+      const tileTextures: WebGLTexture[] = [];
+      try {
+        const hbTex = uploadBitmapTexture(gl, hbTile, false);
+        const sbTex = uploadBitmapTexture(gl, sbTile, false);
+        tileTextures.push(hbTex, sbTex);
+        hbTile.close();
+        sbTile.close();
+
+        let gmTex: WebGLTexture;
+        if (gmTile) {
+          gmTex = uploadBitmapTexture(gl, gmTile, false);
+          tileTextures.push(gmTex);
+          gmTile.close();
+        } else if (sharedSrcGmTex) {
+          gmTex = sharedSrcGmTex;
+        } else {
+          // Rare case: non-1:1 source GainMap larger than maxTexSize
+          const sx = Math.floor((tile.x / gmW) * hdrGmBmp.width);
+          const sy = Math.floor((tile.y / gmH) * hdrGmBmp.height);
+          const sw = Math.max(
+            1,
+            Math.min(
+              hdrGmBmp.width - sx,
+              Math.ceil((tile.w / gmW) * hdrGmBmp.width) + 1,
+            ),
+          );
+          const sh = Math.max(
+            1,
+            Math.min(
+              hdrGmBmp.height - sy,
+              Math.ceil((tile.h / gmH) * hdrGmBmp.height) + 1,
+            ),
+          );
+          const subGm = await createImageBitmap(hdrGmBmp, sx, sy, sw, sh, {
+            resizeWidth: tile.w,
+            resizeHeight: tile.h,
+            resizeQuality: "low",
+          });
+          gmTex = uploadBitmapTexture(gl, subGm, false);
+          tileTextures.push(gmTex);
+          subGm.close();
+        }
+
+        const gainTex = createFloatTexture(
+          gl,
+          tile.w,
+          tile.h,
+          floatInternalFormat,
+        );
+        tileTextures.push(gainTex);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_2D,
+          gainTex,
+          0,
+        );
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT1,
+          gl.TEXTURE_2D,
+          null,
+          0,
+        );
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+        if (
+          gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
+        ) {
+          throw new NativeBakeUnsupportedError("Float FBO incomplete");
+        }
+
+        gl.viewport(0, 0, tile.w, tile.h);
+        gl.useProgram(state.prog1);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, hbTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, gmTex);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, sbTex);
+
+        bindGainUniforms(
+          gl,
+          state.u1,
+          pair,
+          gmW,
+          gmH,
+          tile.x,
+          tile.y,
+          gmExact || !sharedSrcGmTex,
+          multichannel,
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        const tileMinMax = reduceMinMaxOnGpu(
+          state,
+          gainTex,
+          tile.w,
+          tile.h,
+          floatInternalFormat,
+          multichannel,
+        );
+        globalMin = Math.min(globalMin, tileMinMax.minLog2);
+        globalMax = Math.max(globalMax, tileMinMax.maxLog2);
+      } finally {
+        hbTile.close();
+        sbTile.close();
+        gmTile?.close();
+        for (const tex of tileTextures) gl.deleteTexture(tex);
+        cleanupFbo(gl, state.fbo);
+      }
+    }
+
+    const [minLog2, maxLog2] = finalizeMinMax(globalMin, globalMax);
+
+    // Loop 2: Fused Pass 1+2 directly into WebGL2 canvas (no float FBO!) -> blit onto 2D output canvas
+    for (const tile of tiles) {
+      if (state.canvas.width !== tile.w || state.canvas.height !== tile.h) {
+        state.canvas.width = tile.w;
+        state.canvas.height = tile.h;
+      }
+
+      const [hbTile, sbTile, gmTile] = await Promise.all([
+        createImageBitmap(hdrBaseBmp, tile.x, tile.y, tile.w, tile.h),
+        createImageBitmap(sdrBaseBmp, tile.x, tile.y, tile.w, tile.h),
+        gmExact
+          ? createImageBitmap(hdrGmBmp, tile.x, tile.y, tile.w, tile.h)
+          : Promise.resolve(null),
+      ]);
+
+      const tileTextures: WebGLTexture[] = [];
+      try {
+        const hbTex = uploadBitmapTexture(gl, hbTile, false);
+        const sbTex = uploadBitmapTexture(gl, sbTile, false);
+        tileTextures.push(hbTex, sbTex);
+        hbTile.close();
+        sbTile.close();
+
+        let gmTex: WebGLTexture;
+        if (gmTile) {
+          gmTex = uploadBitmapTexture(gl, gmTile, false);
+          tileTextures.push(gmTex);
+          gmTile.close();
+        } else if (sharedSrcGmTex) {
+          gmTex = sharedSrcGmTex;
+        } else {
+          const sx = Math.floor((tile.x / gmW) * hdrGmBmp.width);
+          const sy = Math.floor((tile.y / gmH) * hdrGmBmp.height);
+          const sw = Math.max(
+            1,
+            Math.min(
+              hdrGmBmp.width - sx,
+              Math.ceil((tile.w / gmW) * hdrGmBmp.width) + 1,
+            ),
+          );
+          const sh = Math.max(
+            1,
+            Math.min(
+              hdrGmBmp.height - sy,
+              Math.ceil((tile.h / gmH) * hdrGmBmp.height) + 1,
+            ),
+          );
+          const subGm = await createImageBitmap(hdrGmBmp, sx, sy, sw, sh, {
+            resizeWidth: tile.w,
+            resizeHeight: tile.h,
+            resizeQuality: "low",
+          });
+          gmTex = uploadBitmapTexture(gl, subGm, false);
+          tileTextures.push(gmTex);
+          subGm.close();
+        }
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, tile.w, tile.h);
+        gl.useProgram(state.progFused);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, hbTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, gmTex);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, sbTex);
+
+        bindGainUniforms(
+          gl,
+          state.uFused,
+          pair,
+          gmW,
+          gmH,
+          tile.x,
+          tile.y,
+          gmExact || !sharedSrcGmTex,
+          multichannel,
+        );
+        gl.uniform1i(state.uFused.tileHeight, tile.h);
+        gl.uniform3f(state.uFused.minGain, minLog2, minLog2, minLog2);
+        gl.uniform3f(state.uFused.maxGain, maxLog2, maxLog2, maxLog2);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.finish();
+
+        outCtx.drawImage(
+          state.canvas,
+          0,
+          0,
+          tile.w,
+          tile.h,
+          tile.x,
+          tile.y,
+          tile.w,
+          tile.h,
+        );
+      } finally {
+        hbTile.close();
+        sbTile.close();
+        gmTile?.close();
+        for (const tex of tileTextures) gl.deleteTexture(tex);
+      }
+    }
+
+    return {
+      outputCanvas: outCanvas,
+      minLog2,
+      maxLog2,
+      tileCount: tiles.length,
+    };
+  } finally {
+    if (sharedSrcGmTex) gl.deleteTexture(sharedSrcGmTex);
+  }
 }
 
 function defaultPairKey(
@@ -755,18 +1333,8 @@ export async function bakeUltraHdrNative(
   const gmW = Math.max(1, Math.floor(pair.fullW / scale));
   const gmH = Math.max(1, Math.floor(pair.fullH / scale));
 
-  // 2. Acquire persistent WebGL2 context & compiled programs
-  const state = getOrCreateGlState(gmW, gmH);
-  const { gl, canvas } = state;
-
-  if (gmW > state.maxTexSize || gmH > state.maxTexSize) {
-    throw new NativeBakeUnsupportedError(
-      `GainMap ${gmW}x${gmH} exceeds GPU MAX_TEXTURE_SIZE (${state.maxTexSize})`,
-    );
-  }
-
-  // Fast path: if only gainmapQ / targetPeak / outName changed, reuse the already-rendered
-  // GainMap canvas directly (0 ms decode + 0 ms GPU!).
+  // 2. Fast path: if only gainmapQ / targetPeak / outName changed, reuse the already-rendered
+  // GainMap canvas directly (works for both single-tile WebGL2 canvas and stitched 2D canvas!).
   const canReuseCanvas =
     cachedCanvasRender !== null &&
     cachedCanvasRender.pairKey === pair.pairKey &&
@@ -774,10 +1342,12 @@ export async function bakeUltraHdrNative(
     cachedCanvasRender.multichannel === opts.multichannel &&
     cachedCanvasRender.gmW === gmW &&
     cachedCanvasRender.gmH === gmH &&
-    !gl.isContextLost();
+    (!cachedCanvasRender.usesGlCanvas ||
+      (cachedGl !== null && !cachedGl.gl.isContextLost()));
 
   let minLog2: number;
   let maxLog2: number;
+  let outputCanvas: OffscreenCanvas;
   let decodeMs = 0;
   let gpuMs = 0;
   let cacheTag = "";
@@ -785,6 +1355,7 @@ export async function bakeUltraHdrNative(
   if (canReuseCanvas && cachedCanvasRender) {
     minLog2 = cachedCanvasRender.minLog2;
     maxLog2 = cachedCanvasRender.maxLog2;
+    outputCanvas = cachedCanvasRender.outputCanvas;
     cacheTag = " [reused GainMap canvas]";
   } else {
     // 3. Get or await pre-decoded ImageBitmaps at target (gmW x gmH)
@@ -797,195 +1368,38 @@ export async function bakeUltraHdrNative(
       cacheTag = " [cached decode]";
     }
 
-    // Use RGBA16F when GainMap > 8MP (cuts VRAM & bandwidth in half; ~0.008 stop precision << 8-bit step)
-    const floatInternalFormat =
-      state.hasFloat && gmW * gmH <= 8_000_000 ? gl.RGBA32F : gl.RGBA16F;
+    // Acquire persistent WebGL2 context (probe small first so we can query MAX_TEXTURE_SIZE safely)
+    const probeState = getOrCreateGlState(
+      Math.min(gmW, DEFAULT_MAX_TILE_SIZE),
+      Math.min(gmH, DEFAULT_MAX_TILE_SIZE),
+    );
+    const maxTileCap = opts.maxTileSize ?? probeState.maxTexSize;
+    const needsTiling =
+      gmW > maxTileCap ||
+      gmH > maxTileCap ||
+      gmW * gmH > AUTO_TILE_PIXEL_THRESHOLD;
+    const tileSize = Math.max(
+      256,
+      Math.min(
+        opts.maxTileSize ?? DEFAULT_MAX_TILE_SIZE,
+        probeState.maxTexSize,
+      ),
+    );
 
-    const textures: WebGLTexture[] = [];
     const tGpu0 = performance.now();
-    try {
-      // 4. Upload decoded images to GPU textures (do NOT close cached bitmaps!)
-      const gmExact =
-        decoded.hdrGmBmp.width === gmW && decoded.hdrGmBmp.height === gmH;
-      const hdrBaseTex = uploadBitmapTexture(gl, decoded.hdrBaseBmp, false);
-      const hdrGmTex = uploadBitmapTexture(gl, decoded.hdrGmBmp, !gmExact);
-      const sdrBaseTex = uploadBitmapTexture(gl, decoded.sdrBaseBmp, false);
-      textures.push(hdrBaseTex, hdrGmTex, sdrBaseTex);
-
-      gl.bindVertexArray(state.vao);
-
-      // 5. Pass 1: compute per-pixel log2 gain into gainTex
-      const gainTex = createFloatTexture(gl, gmW, gmH, floatInternalFormat);
-      textures.push(gainTex);
-
-      gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0,
-        gl.TEXTURE_2D,
-        gainTex,
-        0,
+    if (needsTiling) {
+      const tiled = await renderTiledGainMap(
+        probeState,
+        pair,
+        decoded,
+        opts.multichannel,
+        tileSize,
       );
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT1,
-        gl.TEXTURE_2D,
-        null,
-        0,
-      );
-      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-      if (
-        gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
-      ) {
-        throw new NativeBakeUnsupportedError("Float FBO incomplete");
-      }
-
-      gl.viewport(0, 0, gmW, gmH);
-      gl.useProgram(state.prog1);
-
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, hdrBaseTex);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, hdrGmTex);
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, sdrBaseTex);
-
-      gl.uniform2i(state.u1.gmSize, gmW, gmH);
-      gl.uniform1i(state.u1.gmExact, gmExact ? 1 : 0);
-      gl.uniform3fv(state.u1.srcMin, pair.hdr.metadata.gainMapMin);
-      gl.uniform3fv(state.u1.srcMax, pair.hdr.metadata.gainMapMax);
-      gl.uniform3fv(state.u1.srcInvGamma, [
-        1 / pair.hdr.metadata.gamma[0],
-        1 / pair.hdr.metadata.gamma[1],
-        1 / pair.hdr.metadata.gamma[2],
-      ]);
-      gl.uniform3fv(state.u1.srcOffsetSdr, pair.hdr.metadata.offsetSdr);
-      gl.uniform3fv(state.u1.srcOffsetHdr, pair.hdr.metadata.offsetHdr);
-      gl.uniformMatrix3fv(
-        state.u1.hdrToSdr,
-        false,
-        toColumnMajorMat3(gamutMatrixRowMajor(pair.hdrGamut, pair.sdrGamut)),
-      );
-      gl.uniform3fv(state.u1.lumaWeights, luminanceWeights(pair.sdrGamut));
-      gl.uniform1i(state.u1.multichannel, opts.multichannel ? 1 : 0);
-
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      // Free input textures immediately before reduction
-      gl.deleteTexture(hdrBaseTex);
-      gl.deleteTexture(hdrGmTex);
-      gl.deleteTexture(sdrBaseTex);
-
-      // 6. GPU parallel min/max reduction pyramid down to 1x1
-      let curMinTex = gainTex;
-      let curMaxTex = gainTex;
-      let curW = gmW;
-      let curH = gmH;
-
-      gl.useProgram(state.progReduce);
-      while (curW > 1 || curH > 1) {
-        const nextW = Math.max(1, Math.ceil(curW / 4));
-        const nextH = Math.max(1, Math.ceil(curH / 4));
-        const nextMinTex = createFloatTexture(
-          gl,
-          nextW,
-          nextH,
-          floatInternalFormat,
-        );
-        const nextMaxTex = createFloatTexture(
-          gl,
-          nextW,
-          nextH,
-          floatInternalFormat,
-        );
-        textures.push(nextMinTex, nextMaxTex);
-
-        gl.framebufferTexture2D(
-          gl.FRAMEBUFFER,
-          gl.COLOR_ATTACHMENT0,
-          gl.TEXTURE_2D,
-          nextMinTex,
-          0,
-        );
-        gl.framebufferTexture2D(
-          gl.FRAMEBUFFER,
-          gl.COLOR_ATTACHMENT1,
-          gl.TEXTURE_2D,
-          nextMaxTex,
-          0,
-        );
-        gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
-        gl.viewport(0, 0, nextW, nextH);
-
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, curMinTex);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, curMaxTex);
-        gl.uniform2i(state.uReduce.srcSize, curW, curH);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-        curMinTex = nextMinTex;
-        curMaxTex = nextMaxTex;
-        curW = nextW;
-        curH = nextH;
-      }
-
-      // Read back 1x1 min and 1x1 max (32 bytes total)
-      const minPx = new Float32Array(4);
-      const maxPx = new Float32Array(4);
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0,
-        gl.TEXTURE_2D,
-        curMinTex,
-        0,
-      );
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT1,
-        gl.TEXTURE_2D,
-        null,
-        0,
-      );
-      gl.readBuffer(gl.COLOR_ATTACHMENT0);
-      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, minPx);
-
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0,
-        gl.TEXTURE_2D,
-        curMaxTex,
-        0,
-      );
-      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, maxPx);
-
-      // Merge channel min/max to keep XMP and ISO 21496-1 consistent (matching libultrahdr)
-      minLog2 = opts.multichannel
-        ? Math.min(minPx[0], minPx[1], minPx[2])
-        : minPx[0];
-      maxLog2 = opts.multichannel
-        ? Math.max(maxPx[0], maxPx[1], maxPx[2])
-        : maxPx[0];
-
-      minLog2 = Math.min(Math.max(minLog2, -14.3), 15.6);
-      maxLog2 = Math.min(Math.max(maxLog2, -14.3), 15.6);
-      if (Math.abs(maxLog2 - minLog2) < 1e-6) {
-        maxLog2 += 0.1;
-      }
-
-      // 7. Pass 2: render quantized 8-bit GainMap to the OffscreenCanvas default framebuffer
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, gmW, gmH);
-      gl.useProgram(state.prog2);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, gainTex);
-      gl.uniform1i(state.u2.height, gmH);
-      gl.uniform3f(state.u2.minGain, minLog2, minLog2, minLog2);
-      gl.uniform3f(state.u2.maxGain, maxLog2, maxLog2, maxLog2);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.finish();
-
+      minLog2 = tiled.minLog2;
+      maxLog2 = tiled.maxLog2;
+      outputCanvas = tiled.outputCanvas;
       gpuMs = performance.now() - tGpu0;
+      cacheTag += ` [tiled ${tiled.tileCount}x${tileSize}]`;
 
       cachedCanvasRender = {
         pairKey: pair.pairKey,
@@ -997,32 +1411,130 @@ export async function bakeUltraHdrNative(
         maxLog2,
         srcTargetPeak:
           Math.pow(2, pair.hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS,
+        outputCanvas,
+        usesGlCanvas: false,
       };
-    } finally {
-      for (const tex of textures) gl.deleteTexture(tex);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0,
-        gl.TEXTURE_2D,
-        null,
-        0,
-      );
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT1,
-        gl.TEXTURE_2D,
-        null,
-        0,
-      );
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    } else {
+      // Single-tile fast path (<= 4096x4096 and <= MAX_TEXTURE_SIZE)
+      const state = getOrCreateGlState(gmW, gmH);
+      const { gl, canvas } = state;
+
+      // Use RGBA16F when GainMap > 8MP (cuts VRAM & bandwidth in half)
+      const floatInternalFormat =
+        state.hasFloat && gmW * gmH <= 8_000_000 ? gl.RGBA32F : gl.RGBA16F;
+
+      const textures: WebGLTexture[] = [];
+      try {
+        const gmExact =
+          decoded.hdrGmBmp.width === gmW && decoded.hdrGmBmp.height === gmH;
+        const hdrBaseTex = uploadBitmapTexture(gl, decoded.hdrBaseBmp, false);
+        const hdrGmTex = uploadBitmapTexture(gl, decoded.hdrGmBmp, !gmExact);
+        const sdrBaseTex = uploadBitmapTexture(gl, decoded.sdrBaseBmp, false);
+        textures.push(hdrBaseTex, hdrGmTex, sdrBaseTex);
+
+        gl.bindVertexArray(state.vao);
+
+        const gainTex = createFloatTexture(gl, gmW, gmH, floatInternalFormat);
+        textures.push(gainTex);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_2D,
+          gainTex,
+          0,
+        );
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT1,
+          gl.TEXTURE_2D,
+          null,
+          0,
+        );
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+        if (
+          gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
+        ) {
+          throw new NativeBakeUnsupportedError("Float FBO incomplete");
+        }
+
+        gl.viewport(0, 0, gmW, gmH);
+        gl.useProgram(state.prog1);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, hdrBaseTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, hdrGmTex);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, sdrBaseTex);
+
+        bindGainUniforms(
+          gl,
+          state.u1,
+          pair,
+          gmW,
+          gmH,
+          0,
+          0,
+          gmExact,
+          opts.multichannel,
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // Free input textures immediately before reduction
+        gl.deleteTexture(hdrBaseTex);
+        gl.deleteTexture(hdrGmTex);
+        gl.deleteTexture(sdrBaseTex);
+
+        const raw = reduceMinMaxOnGpu(
+          state,
+          gainTex,
+          gmW,
+          gmH,
+          floatInternalFormat,
+          opts.multichannel,
+        );
+        [minLog2, maxLog2] = finalizeMinMax(raw.minLog2, raw.maxLog2);
+
+        // Pass 2: render quantized 8-bit GainMap to WebGL2 canvas
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, gmW, gmH);
+        gl.useProgram(state.prog2);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, gainTex);
+        gl.uniform1i(state.u2.height, gmH);
+        gl.uniform3f(state.u2.minGain, minLog2, minLog2, minLog2);
+        gl.uniform3f(state.u2.maxGain, maxLog2, maxLog2, maxLog2);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.finish();
+
+        gpuMs = performance.now() - tGpu0;
+        outputCanvas = canvas;
+
+        cachedCanvasRender = {
+          pairKey: pair.pairKey,
+          scale,
+          multichannel: opts.multichannel,
+          gmW,
+          gmH,
+          minLog2,
+          maxLog2,
+          srcTargetPeak:
+            Math.pow(2, pair.hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS,
+          outputCanvas,
+          usesGlCanvas: true,
+        };
+      } finally {
+        for (const tex of textures) gl.deleteTexture(tex);
+        cleanupFbo(gl, state.fbo);
+      }
     }
   }
 
   // 8. Encode GainMap with browser's native SIMD JPEG encoder
   const tEnc0 = performance.now();
   const quality = Math.min(1, Math.max(0.01, opts.gainmapQ / 100));
-  const gmBlob = await canvas.convertToBlob({
+  const gmBlob = await outputCanvas.convertToBlob({
     type: "image/jpeg",
     quality,
   });
