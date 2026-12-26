@@ -13,7 +13,6 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Icon, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -29,14 +28,17 @@ use crate::hdr_viewport::{
 };
 use crate::scanner::{DetectedPair, ScanReport, compute_output_path, scan_inputs};
 
-const COL_CANVAS: u32 = 0x090A0D;
-const COL_SIDEBAR: u32 = 0x101216;
-const COL_CARD: u32 = 0x161920;
-const COL_HOVER: u32 = 0x1E222B;
-const COL_BORDER: u32 = 0x222631;
-const COL_TEXT: u32 = 0xF3F4F6;
-const COL_SECONDARY: u32 = 0xA1A8B6;
-const COL_MUTED: u32 = 0x6B7280;
+const COL_CANVAS: u32 = 0x08090C;
+const COL_SIDEBAR: u32 = 0x0F1115;
+const COL_WELL: u32 = 0x0B0D11;
+const COL_CARD: u32 = 0x151820;
+const COL_HOVER: u32 = 0x1C202A;
+const COL_ACTIVE: u32 = 0x262C3A;
+const COL_BORDER: u32 = 0x1F2430;
+const COL_BORDER_STRONG: u32 = 0x333B4D;
+const COL_TEXT: u32 = 0xF1F3F7;
+const COL_SECONDARY: u32 = 0x9CA3B2;
+const COL_MUTED: u32 = 0x676F80;
 const COL_AMBER: u32 = 0xF59E0B;
 const COL_BLUE: u32 = 0x3B82F6;
 const COL_GREEN: u32 = 0x10B981;
@@ -124,7 +126,6 @@ enum BtnKind {
     Danger,
     Outline,
     Ghost,
-    Amber,
 }
 
 fn action_button(
@@ -146,12 +147,21 @@ fn action_button_with_icon(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let label: SharedString = label.into();
-    let (bg, hover_bg, fg) = match kind {
-        BtnKind::Primary => (rgb(COL_BLUE), rgb(0x2563EB), rgb(0xFFFFFF)),
-        BtnKind::Danger => (rgb(COL_RED), rgb(0xDC2626), rgb(0xFFFFFF)),
-        BtnKind::Outline => (rgb(COL_CARD), rgb(COL_HOVER), rgb(COL_TEXT)),
-        BtnKind::Ghost => (rgb(COL_SIDEBAR), rgb(COL_HOVER), rgb(COL_SECONDARY)),
-        BtnKind::Amber => (rgb(COL_AMBER), rgb(0xD97706), rgb(COL_CANVAS)),
+    let (bg, hover_bg, fg, border_col) = match kind {
+        BtnKind::Primary => (rgb(COL_BLUE), rgb(0x2563EB), rgb(0xFFFFFF), rgb(COL_BLUE)),
+        BtnKind::Danger => (rgb(COL_RED), rgb(0xDC2626), rgb(0xFFFFFF), rgb(COL_RED)),
+        BtnKind::Outline => (
+            rgb(COL_CARD),
+            rgb(COL_HOVER),
+            rgb(COL_TEXT),
+            rgb(COL_BORDER),
+        ),
+        BtnKind::Ghost => (
+            rgb(COL_SIDEBAR),
+            rgb(COL_HOVER),
+            rgb(COL_SECONDARY),
+            rgb(COL_SIDEBAR),
+        ),
     };
     let mut el = div()
         .id(id)
@@ -161,8 +171,10 @@ fn action_button_with_icon(
         .justify_center()
         .gap_1p5()
         .h(px(28.))
-        .px(px(11.))
+        .px(px(10.))
         .rounded_lg()
+        .border_1()
+        .border_color(border_col)
         .bg(bg)
         .text_color(fg)
         .text_xs()
@@ -194,10 +206,10 @@ fn seg_button(
         if amber {
             (rgb(COL_AMBER), rgb(COL_CANVAS))
         } else {
-            (rgb(0x262B36), rgb(COL_TEXT))
+            (rgb(COL_ACTIVE), rgb(COL_TEXT))
         }
     } else {
-        (rgb(COL_CARD), rgb(COL_SECONDARY))
+        (rgb(COL_WELL), rgb(COL_SECONDARY))
     };
     let mut el = div()
         .id(id)
@@ -205,7 +217,7 @@ fn seg_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap_1p5()
         .h(px(26.))
         .px(px(10.))
         .rounded_md()
@@ -218,7 +230,7 @@ fn seg_button(
             FontWeight::MEDIUM
         })
         .when_some(icon, |this, ic| {
-            this.child(Icon::new(ic).size(px(12.5)).text_color(fg))
+            this.child(Icon::new(ic).size(px(13.)).text_color(fg))
         })
         .child(label)
         .when(disabled, |this| this.opacity(0.4))
@@ -229,6 +241,99 @@ fn seg_button(
         .when(!disabled && active, |this| this.cursor_pointer());
     if !disabled {
         el = el.on_click(on_click);
+    }
+    el.into_any_element()
+}
+
+fn param_seg_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    let mut el = div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(26.))
+        .rounded_md()
+        .border_1()
+        .border_color(if active {
+            rgb(COL_BORDER_STRONG)
+        } else {
+            rgb(COL_WELL)
+        })
+        .bg(if active {
+            rgb(COL_ACTIVE)
+        } else {
+            rgb(COL_WELL)
+        })
+        .text_color(if active {
+            rgb(COL_TEXT)
+        } else {
+            rgb(COL_SECONDARY)
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .child(label)
+        .when(disabled, |this| this.opacity(0.4))
+        .when(!disabled && !active, |this| {
+            this.cursor_pointer()
+                .hover(|style| style.bg(rgb(COL_HOVER)).text_color(rgb(COL_TEXT)))
+        })
+        .when(!disabled && active, |this| this.cursor_pointer());
+    if !disabled {
+        el = el.on_click(on_click);
+    }
+    el.into_any_element()
+}
+
+fn darkroom_switch(
+    id: impl Into<ElementId>,
+    checked: bool,
+    disabled: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut el = div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .w(px(34.))
+        .h(px(19.))
+        .p(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(if checked {
+            rgb(0x3B82F6)
+        } else {
+            rgb(COL_BORDER_STRONG)
+        })
+        .bg(if checked {
+            rgb(0x2563EB)
+        } else {
+            rgb(COL_CARD)
+        })
+        .when(checked, |this| this.justify_end())
+        .when(!checked, |this| this.justify_start())
+        .when(disabled, |this| this.opacity(0.4))
+        .when(!disabled, |this| this.cursor_pointer())
+        .child(div().w(px(13.)).h(px(13.)).rounded_full().bg(if checked {
+            rgb(0xF8FAFC)
+        } else {
+            rgb(COL_SECONDARY)
+        }));
+    if !disabled {
+        el = el.on_click(on_toggle);
     }
     el.into_any_element()
 }
@@ -358,6 +463,53 @@ fn window_raw_hwnd(_window: &Window) -> Option<isize> {
     None
 }
 
+#[cfg(windows)]
+fn apply_window_icon(parent_hwnd: isize) {
+    use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SendMessageW,
+        WM_SETICON,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let Ok(hmodule) = GetModuleHandleW(None) else {
+            return;
+        };
+        let hwnd = HWND(parent_hwnd as *mut core::ffi::c_void);
+        let hinst: windows::Win32::Foundation::HINSTANCE = HMODULE(hmodule.0).into();
+        // winresource embeds the main app icon as resource ID 1 (MAKEINTRESOURCEW(1)).
+        let res_id = PCWSTR::from_raw(std::ptr::without_provenance(1));
+        if let Ok(big) = LoadImageW(Some(hinst), res_id, IMAGE_ICON, 48, 48, LR_SHARED) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big.0 as isize)),
+            );
+        }
+        if let Ok(small) = LoadImageW(
+            Some(hinst),
+            res_id,
+            IMAGE_ICON,
+            16,
+            16,
+            LR_SHARED | LR_DEFAULTSIZE,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small.0 as isize)),
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_window_icon(_parent_hwnd: isize) {}
+
 impl StudioApp {
     pub fn new(
         initial_paths: Vec<PathBuf>,
@@ -382,6 +534,7 @@ impl StudioApp {
         };
         let viewport: ViewportSlot = Rc::new(RefCell::new(None));
         if let Some(parent) = parent_hwnd {
+            apply_window_icon(parent);
             initial_display = query_window_display_hdr(parent);
             if let Some(g) = gpu.clone()
                 && let Ok(vp) = HdrViewport::new(g, parent)
@@ -1318,36 +1471,29 @@ impl StudioApp {
                     .map(|gm| gm.target_peak_nits)
                     .unwrap_or(0.0);
                 let match_badge = if row.pair.matched_by_doc_id {
-                    badge("DocID", rgb(0x93C5FD), rgb(0x1E3A8A))
+                    badge("DocID", rgb(0x93C5FD), rgb(0x172542))
                 } else {
-                    badge("文件名", rgb(0xFCD34D), rgb(0x3A2A0B))
+                    badge("文件名", rgb(0xFCD34D), rgb(0x2E230B))
                 };
                 let (status_label, status_fg, status_bg) = match &row.status {
                     RowStatus::Ready => {
                         if row.pair.already_exported {
-                            ("强制覆盖".to_string(), rgb(COL_AMBER), rgb(0x3A2A0B))
+                            ("强制覆盖".to_string(), rgb(COL_AMBER), rgb(0x2E230B))
                         } else {
-                            ("待导出".to_string(), rgb(COL_SECONDARY), rgb(COL_HOVER))
+                            ("待导出".to_string(), rgb(0x93C5FD), rgb(0x172542))
                         }
                     }
-                    RowStatus::Skipped => ("已跳过".to_string(), rgb(COL_MUTED), rgb(COL_CARD)),
-                    RowStatus::Queued => ("排队中".to_string(), rgb(0x93C5FD), rgb(0x1E3A8A)),
-                    RowStatus::Baking => ("导出中…".to_string(), rgb(COL_AMBER), rgb(0x3A2A0B)),
+                    RowStatus::Skipped => ("已跳过".to_string(), rgb(COL_MUTED), rgb(COL_WELL)),
+                    RowStatus::Queued => ("排队中".to_string(), rgb(0x93C5FD), rgb(0x172542)),
+                    RowStatus::Baking => ("导出中…".to_string(), rgb(COL_AMBER), rgb(0x2E230B)),
                     RowStatus::Done(outcome) => (
-                        format!("已完成 · {:.0} ms", outcome.elapsed_ms),
+                        format!("{:.0} ms", outcome.elapsed_ms),
                         rgb(COL_GREEN),
-                        rgb(0x0B2E24),
+                        rgb(0x0D2820),
                     ),
-                    RowStatus::Failed(_) => ("失败".to_string(), rgb(COL_RED), rgb(0x3A1214)),
+                    RowStatus::Failed(_) => ("失败".to_string(), rgb(COL_RED), rgb(0x331416)),
                 };
 
-                let thumb_icon_color = if is_selected_row {
-                    rgb(COL_AMBER)
-                } else if matches!(row.status, RowStatus::Done(_)) {
-                    rgb(COL_GREEN)
-                } else {
-                    rgb(COL_MUTED)
-                };
                 let row_el = div()
                     .id(("pair-row", idx))
                     .flex()
@@ -1357,11 +1503,11 @@ impl StudioApp {
                     .px_2p5()
                     .py_2()
                     .rounded_lg()
-                    .border_l_2()
+                    .border_1()
                     .border_color(if is_selected_row {
-                        rgb(COL_AMBER)
+                        rgb(COL_BORDER_STRONG)
                     } else {
-                        rgb(COL_SIDEBAR)
+                        rgb(COL_BORDER)
                     })
                     .bg(if is_selected_row {
                         rgb(COL_HOVER)
@@ -1377,8 +1523,18 @@ impl StudioApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
+                            .gap_2()
+                            .flex_1()
                             .min_w_0()
+                            .child(div().flex_none().w(px(2.5)).h(px(28.)).rounded_full().bg(
+                                if is_selected_row {
+                                    rgb(COL_AMBER)
+                                } else if matches!(row.status, RowStatus::Done(_)) {
+                                    rgb(COL_GREEN)
+                                } else {
+                                    rgb(COL_CARD)
+                                },
+                            ))
                             .child(
                                 Checkbox::new(("row-check", idx))
                                     .checked(row.selected)
@@ -1393,31 +1549,17 @@ impl StudioApp {
                             )
                             .child(
                                 div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(32.))
-                                    .h(px(32.))
-                                    .rounded_md()
-                                    .bg(rgb(COL_CANVAS))
-                                    .child(
-                                        Icon::new(LucideIcon::Image)
-                                            .size(px(15.))
-                                            .text_color(thumb_icon_color),
-                                    ),
-                            )
-                            .child(
-                                div()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
+                                    .flex_1()
                                     .min_w_0()
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
+                                            .min_w_0()
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -1428,15 +1570,20 @@ impl StudioApp {
                                             )
                                             .child(match_badge),
                                     )
-                                    .child(div().text_xs().text_color(rgb(COL_MUTED)).child(
-                                        format!(
-                                            "{}×{} · {} · {:.0} nit",
-                                            row.pair.sdr.summary.width,
-                                            row.pair.sdr.summary.height,
-                                            gamut,
-                                            peak,
-                                        ),
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(COL_MUTED))
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(format!(
+                                                "{}×{} · {} · {:.0} nit",
+                                                row.pair.sdr.summary.width,
+                                                row.pair.sdr.summary.height,
+                                                gamut,
+                                                peak,
+                                            )),
+                                    ),
                             ),
                     )
                     .child(badge(status_label, status_fg, status_bg));
@@ -1449,7 +1596,7 @@ impl StudioApp {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(330.))
+            .w(px(320.))
             .h_full()
             .bg(rgb(COL_SIDEBAR))
             .border_r_1()
@@ -1476,13 +1623,21 @@ impl StudioApp {
                                     .text_color(rgb(COL_TEXT))
                                     .child("照片队列"),
                             )
-                            .child(div().text_xs().text_color(rgb(COL_MUTED)).child(hint)),
+                            .child(badge(
+                                format!("{total} 组"),
+                                rgb(COL_SECONDARY),
+                                rgb(COL_CARD),
+                            )),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(COL_MUTED))
-                            .child(self.status_banner.clone()),
+                            .child(if total > 0 {
+                                hint
+                            } else {
+                                self.status_banner.clone()
+                            }),
                     )
                     .child(
                         div()
@@ -1592,7 +1747,9 @@ impl StudioApp {
                 .gap_0p5()
                 .p(px(2.))
                 .rounded_lg()
-                .bg(rgb(COL_CARD))
+                .border_1()
+                .border_color(rgb(COL_BORDER))
+                .bg(rgb(COL_WELL))
                 .child(seg_button(
                     "source-output",
                     None,
@@ -1656,7 +1813,9 @@ impl StudioApp {
                             .gap_0p5()
                             .p(px(2.))
                             .rounded_lg()
-                            .bg(rgb(COL_CARD))
+                            .border_1()
+                            .border_color(rgb(COL_BORDER))
+                            .bg(rgb(COL_WELL))
                             .child(mode_button(
                                 LucideIcon::Sun,
                                 "HDR",
@@ -2007,15 +2166,15 @@ impl StudioApp {
                         .gap_0p5()
                         .px_3()
                         .py_2()
-                        .rounded_md()
+                        .rounded_lg()
                         .border_1()
                         .border_color(if active {
-                            rgb(COL_AMBER)
+                            rgb(COL_BORDER_STRONG)
                         } else {
                             rgb(COL_BORDER)
                         })
                         .bg(if active {
-                            rgb(COL_HOVER)
+                            rgb(COL_ACTIVE)
                         } else {
                             rgb(COL_CARD)
                         })
@@ -2031,19 +2190,13 @@ impl StudioApp {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if active {
-                                            rgb(COL_AMBER)
-                                        } else {
-                                            rgb(COL_TEXT)
-                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(COL_TEXT))
                                         .child(preset.title),
                                 )
                                 .when(active, |this| {
-                                    this.child(
-                                        div().text_xs().text_color(rgb(COL_AMBER)).child("当前"),
-                                    )
+                                    this.child(badge("当前", rgb(COL_AMBER), rgb(0x2E230B)))
                                 }),
                         )
                         .child(
@@ -2063,16 +2216,20 @@ impl StudioApp {
                 cards
             });
 
-        let mut scale_row = div().flex().items_center().gap_1p5();
+        let mut scale_row = div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .p(px(2.))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(COL_BORDER))
+            .bg(rgb(COL_WELL));
         for scale in [1u32, 2, 4] {
-            scale_row = scale_row.child(action_button(
+            scale_row = scale_row.child(param_seg_item(
                 ("scale", scale as usize),
                 format!("{scale}×"),
-                if cfg.scale == scale {
-                    BtnKind::Amber
-                } else {
-                    BtnKind::Outline
-                },
+                cfg.scale == scale,
                 is_baking,
                 cx.listener(move |this, _, _, cx| {
                     this.config.scale = scale;
@@ -2080,16 +2237,20 @@ impl StudioApp {
                 }),
             ));
         }
-        let mut quality_row = div().flex().items_center().gap_1p5();
+        let mut quality_row = div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .p(px(2.))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(COL_BORDER))
+            .bg(rgb(COL_WELL));
         for q in [80u8, 85, 90, 95, 100] {
-            quality_row = quality_row.child(action_button(
+            quality_row = quality_row.child(param_seg_item(
                 ("quality", usize::from(q)),
                 format!("{q}"),
-                if cfg.gainmap_quality == q {
-                    BtnKind::Amber
-                } else {
-                    BtnKind::Outline
-                },
+                cfg.gainmap_quality == q,
                 is_baking,
                 cx.listener(move |this, _, _, cx| {
                     this.config.gainmap_quality = q;
@@ -2098,7 +2259,15 @@ impl StudioApp {
             ));
         }
 
-        let mut peak_row = div().flex().items_center().gap_1();
+        let mut peak_row = div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .p(px(2.))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(COL_BORDER))
+            .bg(rgb(COL_WELL));
         for (idx, (label, peak_opt)) in [
             ("自动", None),
             ("1000", Some(1000.0f32)),
@@ -2114,14 +2283,10 @@ impl StudioApp {
                 (Some(a), Some(b)) => (a - b).abs() < 1.0,
                 _ => false,
             };
-            peak_row = peak_row.child(action_button(
+            peak_row = peak_row.child(param_seg_item(
                 ("peak", idx),
                 label,
-                if active {
-                    BtnKind::Amber
-                } else {
-                    BtnKind::Outline
-                },
+                active,
                 is_baking,
                 cx.listener(move |this, _, _, cx| {
                     this.config.target_peak_nits = peak_opt;
@@ -2147,12 +2312,20 @@ impl StudioApp {
             } else {
                 0.0
             };
+            let gm_share = if est_total > 0 {
+                ((est_gm as f32 / est_total as f32) * 100.0).clamp(4.0, 96.0)
+            } else {
+                15.0
+            };
+            let base_share = 100.0 - gm_share;
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_1p5()
                 .p_3()
                 .rounded_lg()
+                .border_1()
+                .border_color(rgb(COL_BORDER))
                 .bg(rgb(COL_CARD))
                 .child(
                     div()
@@ -2164,8 +2337,29 @@ impl StudioApp {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x93C5FD))
+                                .text_color(rgb(COL_TEXT))
                                 .child(format!("约 {}", fmt_bytes(est_total))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .h(px(5.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgb(COL_WELL))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(base_share / 100.0))
+                                .bg(rgb(0x475569)),
+                        )
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(gm_share / 100.0))
+                                .bg(rgb(COL_AMBER)),
                         ),
                 )
                 .child(meta_row(
@@ -2197,14 +2391,13 @@ impl StudioApp {
         let detail_section = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_2p5()
             .child(section_title("精细参数"))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
                             .text_xs()
@@ -2216,9 +2409,8 @@ impl StudioApp {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
                             .text_xs()
@@ -2252,15 +2444,15 @@ impl StudioApp {
                             .text_color(rgb(COL_SECONDARY))
                             .child("多通道 RGB (4:4:4)"),
                     )
-                    .child(
-                        Switch::new("multichannel-switch")
-                            .checked(cfg.multichannel)
-                            .disabled(is_baking)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.config.multichannel = *checked;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(darkroom_switch(
+                        "multichannel-switch",
+                        cfg.multichannel,
+                        is_baking,
+                        cx.listener(|this, _, _, cx| {
+                            this.config.multichannel = !this.config.multichannel;
+                            cx.notify();
+                        }),
+                    )),
             );
 
         let out_label = match &self.output_dir {
@@ -2286,21 +2478,22 @@ impl StudioApp {
                             .text_color(rgb(COL_SECONDARY))
                             .child("跳过已导出文件"),
                     )
-                    .child(
-                        Switch::new("skip-existing-switch")
-                            .checked(skip_existing)
-                            .disabled(is_baking)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.set_skip_existing(*checked, cx);
-                            })),
-                    ),
+                    .child(darkroom_switch(
+                        "skip-existing-switch",
+                        skip_existing,
+                        is_baking,
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.skip_existing;
+                            this.set_skip_existing(next, cx);
+                        }),
+                    )),
             )
             .when(has_gpu, |this| {
                 this.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .gap_1()
                         .child(
                             div()
                                 .flex()
@@ -2313,15 +2506,15 @@ impl StudioApp {
                                         .text_color(rgb(COL_SECONDARY))
                                         .child("使用 wgpu GPU 计算导出"),
                                 )
-                                .child(
-                                    Switch::new("gpu-bake-switch")
-                                        .checked(use_gpu_bake)
-                                        .disabled(is_baking)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.use_gpu_bake = *checked;
-                                            cx.notify();
-                                        })),
-                                ),
+                                .child(darkroom_switch(
+                                    "gpu-bake-switch",
+                                    use_gpu_bake,
+                                    is_baking,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.use_gpu_bake = !this.use_gpu_bake;
+                                        cx.notify();
+                                    }),
+                                )),
                         )
                         .child(
                             div()
@@ -2522,7 +2715,7 @@ impl StudioApp {
 
         div()
             .flex_none()
-            .w(px(290.))
+            .w(px(308.))
             .h_full()
             .bg(rgb(COL_SIDEBAR))
             .border_l_1()
