@@ -463,6 +463,70 @@ fn window_raw_hwnd(_window: &Window) -> Option<isize> {
     None
 }
 
+fn state_file_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|dir| {
+            PathBuf::from(dir)
+                .join("UltraHDR Studio")
+                .join("session.txt")
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|dir| dir.join("ultrahdr-studio").join("session.txt"))
+    }
+}
+
+fn load_saved_session() -> (Vec<PathBuf>, Option<PathBuf>) {
+    let Some(path) = state_file_path() else {
+        return (Vec::new(), None);
+    };
+    let Ok(content) = fs::read_to_string(path) else {
+        return (Vec::new(), None);
+    };
+    let mut inputs = Vec::new();
+    let mut output_dir = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("OUT:") {
+            let p = PathBuf::from(rest.trim());
+            if p.is_dir() {
+                output_dir = Some(p);
+            }
+        } else if let Some(rest) = line.strip_prefix("IN:") {
+            let p = PathBuf::from(rest.trim());
+            if p.exists() {
+                inputs.push(p);
+            }
+        }
+    }
+    (inputs, output_dir)
+}
+
+fn save_session(inputs: &[PathBuf], output_dir: Option<&Path>) {
+    let Some(path) = state_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut buf = String::new();
+    if let Some(out) = output_dir {
+        buf.push_str("OUT:");
+        buf.push_str(&out.to_string_lossy());
+        buf.push('\n');
+    }
+    for p in inputs {
+        buf.push_str("IN:");
+        buf.push_str(&p.to_string_lossy());
+        buf.push('\n');
+    }
+    let _ = fs::write(path, buf);
+}
+
 #[cfg(windows)]
 fn apply_window_icon(parent_hwnd: isize) {
     use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, WPARAM};
@@ -543,9 +607,11 @@ impl StudioApp {
             }
         }
 
+        let (saved_inputs, saved_output_dir) = load_saved_session();
+
         let mut app = Self {
             input_roots: Vec::new(),
-            output_dir: None,
+            output_dir: saved_output_dir,
             config: BakeConfig::default(),
             skip_existing: true,
             use_gpu_bake: false,
@@ -581,8 +647,14 @@ impl StudioApp {
 
         if !initial_paths.is_empty() {
             app.add_inputs(initial_paths, cx);
+        } else if !saved_inputs.is_empty() {
+            app.add_inputs(saved_inputs, cx);
         }
         app
+    }
+
+    fn persist_session(&self) {
+        save_session(&self.input_roots, self.output_dir.as_deref());
     }
 
     fn has_selection(&self) -> bool {
@@ -628,6 +700,7 @@ impl StudioApp {
             }
         }
         if added > 0 || !self.input_roots.is_empty() {
+            self.persist_session();
             self.start_scan(cx);
         }
     }
@@ -730,6 +803,7 @@ impl StudioApp {
         if let Some(vp) = self.viewport.borrow_mut().as_mut() {
             vp.set_visible(false);
         }
+        self.persist_session();
         cx.notify();
     }
 
@@ -796,6 +870,7 @@ impl StudioApp {
             return;
         }
         self.output_dir = dir;
+        self.persist_session();
         let out_dir = self.output_dir.clone();
         let skip = self.skip_existing;
         let mut old_temps = Vec::new();
