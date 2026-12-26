@@ -1,0 +1,1112 @@
+//! Windows scRGB HDR child-window viewport plus preview decoder.
+//!
+//! The viewport is a borderless child HWND of the GPUI window. It is configured
+//! as `Rgba16Float` + `ExtendedSrgbLinear` (DXGI scRGB) when the monitor has
+//! Windows HDR enabled, falling back to `Bgra8UnormSrgb` + `Srgb` otherwise.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use rayon::prelude::*;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+
+use crate::baker::gamut_matrix;
+use crate::gpu::GpuContext;
+use crate::jpeg::{
+    ColorGamut, GainMapMetadata, detect_icc_color_gamut, parse_jpeg_image, parse_ultra_hdr_jpeg,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    Hdr,
+    Sdr,
+    Split,
+    GainMap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayHdrInfo {
+    pub hdr_supported: bool,
+    pub hdr_enabled: bool,
+    pub bits_per_channel: u32,
+    pub sdr_white_nits: f32,
+}
+
+fn fallback_display_info() -> DisplayHdrInfo {
+    DisplayHdrInfo {
+        hdr_supported: false,
+        hdr_enabled: false,
+        bits_per_channel: 8,
+        sdr_white_nits: 80.0,
+    }
+}
+
+/// Decoded, downsized preview frames ready for GPU upload.
+#[derive(Debug)]
+pub struct DecodedPreview {
+    pub width: u32,
+    pub height: u32,
+    pub gm_width: u32,
+    pub gm_height: u32,
+    /// SDR base image, tightly packed RGBA8 (`width * height * 4`).
+    pub sdr_base: Vec<u8>,
+    /// UltraHDR primary / base image, tightly packed RGBA8.
+    pub hdr_base: Vec<u8>,
+    /// Gain map image, tightly packed RGBA8 (`gm_width * gm_height * 4`).
+    pub gain_map: Vec<u8>,
+    pub sdr_gamut: ColorGamut,
+    pub hdr_gamut: ColorGamut,
+    pub metadata: GainMapMetadata,
+}
+
+const PREVIEW_MAX_DIM: usize = 3840;
+
+fn decode_jpeg_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
+    let opts = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .set_max_width(65_535)
+        .set_max_height(65_535);
+    let mut dec = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
+    let pixels = dec
+        .decode()
+        .context("Failed to decode preview JPEG with zune-jpeg")?;
+    let info = dec.info().context("Missing decoded JPEG info")?;
+    Ok((pixels, usize::from(info.width), usize::from(info.height)))
+}
+
+fn to_rgba8_box(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    if src_w == dst_w && src_h == dst_h {
+        out.par_chunks_mut(dst_w * 4)
+            .enumerate()
+            .for_each(|(y, row_out)| {
+                let src_row = &rgb[y * src_w * 3..(y + 1) * src_w * 3];
+                for x in 0..src_w {
+                    let s = x * 3;
+                    let d = x * 4;
+                    row_out[d] = src_row[s];
+                    row_out[d + 1] = src_row[s + 1];
+                    row_out[d + 2] = src_row[s + 2];
+                    row_out[d + 3] = 255;
+                }
+            });
+        return out;
+    }
+
+    out.par_chunks_mut(dst_w * 4)
+        .enumerate()
+        .for_each(|(dy, row_out)| {
+            let y0 = dy * src_h / dst_h;
+            let y1 = (((dy + 1) * src_h).div_ceil(dst_h)).max(y0 + 1).min(src_h);
+            for dx in 0..dst_w {
+                let x0 = dx * src_w / dst_w;
+                let x1 = (((dx + 1) * src_w).div_ceil(dst_w)).max(x0 + 1).min(src_w);
+                let mut r = 0u32;
+                let mut g = 0u32;
+                let mut b = 0u32;
+                let mut count = 0u32;
+                for py in y0..y1 {
+                    let row = py * src_w;
+                    for px in x0..x1 {
+                        let idx = (row + px) * 3;
+                        r += u32::from(rgb[idx]);
+                        g += u32::from(rgb[idx + 1]);
+                        b += u32::from(rgb[idx + 2]);
+                        count += 1;
+                    }
+                }
+                let c = count.max(1) as f32;
+                let d = dx * 4;
+                row_out[d] = (r as f32 / c).round() as u8;
+                row_out[d + 1] = (g as f32 / c).round() as u8;
+                row_out[d + 2] = (b as f32 / c).round() as u8;
+                row_out[d + 3] = 255;
+            }
+        });
+    out
+}
+
+fn scaled_dim(src: usize, factor: f32) -> usize {
+    if factor >= 1.0 {
+        src
+    } else {
+        ((src as f32 * factor).round() as usize).max(1)
+    }
+}
+
+/// Decode the SDR + UltraHDR pair in parallel for preview.
+///
+/// Images larger than 3840 px on their long edge are box-downsampled in the
+/// same aspect ratio; all buffers are returned as RGBA8.
+pub fn decode_preview_pair(sdr_path: &Path, uhdr_path: &Path) -> Result<DecodedPreview> {
+    let sdr_bytes =
+        fs::read(sdr_path).with_context(|| format!("Failed to read {}", sdr_path.display()))?;
+    let uhdr_bytes =
+        fs::read(uhdr_path).with_context(|| format!("Failed to read {}", uhdr_path.display()))?;
+
+    let sdr_parsed = parse_jpeg_image(&sdr_bytes, 0)
+        .with_context(|| format!("Invalid SDR JPEG: {}", sdr_path.display()))?;
+    let uhdr_parsed = parse_ultra_hdr_jpeg(&uhdr_bytes)
+        .with_context(|| format!("Missing UltraHDR gain map in {}", uhdr_path.display()))?;
+
+    let sdr_gamut = sdr_parsed
+        .icc_profile
+        .as_deref()
+        .and_then(detect_icc_color_gamut)
+        .unwrap_or(ColorGamut::DisplayP3);
+    let hdr_gamut = uhdr_parsed.gamut.unwrap_or(ColorGamut::DisplayP3);
+    let metadata = uhdr_parsed.metadata;
+
+    let ((sdr_res, hdr_res), gm_res) = rayon::join(
+        || {
+            rayon::join(
+                || decode_jpeg_rgb(&sdr_bytes),
+                || decode_jpeg_rgb(uhdr_parsed.primary_bytes),
+            )
+        },
+        || decode_jpeg_rgb(uhdr_parsed.gain_map_bytes),
+    );
+    let (sdr_rgb, sdr_w, sdr_h) = sdr_res?;
+    let (hdr_rgb, hdr_w, hdr_h) = hdr_res?;
+    let (gm_rgb, gm_w, gm_h) = gm_res?;
+    ensure!(
+        sdr_w == hdr_w && sdr_h == hdr_h,
+        "Preview resolution mismatch: SDR is {}x{}, HDR primary is {}x{}",
+        sdr_w,
+        sdr_h,
+        hdr_w,
+        hdr_h
+    );
+
+    let max_dim = sdr_w.max(sdr_h);
+    let factor = if max_dim > PREVIEW_MAX_DIM {
+        PREVIEW_MAX_DIM as f32 / max_dim as f32
+    } else {
+        1.0
+    };
+    let dst_w = scaled_dim(sdr_w, factor);
+    let dst_h = scaled_dim(sdr_h, factor);
+    let gm_dst_w = scaled_dim(gm_w, factor);
+    let gm_dst_h = scaled_dim(gm_h, factor);
+
+    let (sdr_base, (hdr_base, gain_map)) = rayon::join(
+        || to_rgba8_box(&sdr_rgb, sdr_w, sdr_h, dst_w, dst_h),
+        || {
+            rayon::join(
+                || to_rgba8_box(&hdr_rgb, sdr_w, sdr_h, dst_w, dst_h),
+                || to_rgba8_box(&gm_rgb, gm_w, gm_h, gm_dst_w, gm_dst_h),
+            )
+        },
+    );
+
+    Ok(DecodedPreview {
+        width: dst_w as u32,
+        height: dst_h as u32,
+        gm_width: gm_dst_w as u32,
+        gm_height: gm_dst_h as u32,
+        sdr_base,
+        hdr_base,
+        gain_map,
+        sdr_gamut,
+        hdr_gamut,
+        metadata,
+    })
+}
+
+#[cfg(windows)]
+pub fn query_window_display_hdr(hwnd_raw: isize) -> DisplayHdrInfo {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+        QueryDisplayConfig,
+    };
+    use windows::Win32::Foundation::{HWND, NO_ERROR};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    };
+
+    if hwnd_raw == 0 {
+        return fallback_display_info();
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return fallback_display_info();
+        }
+        let mut monitor_info = MONITORINFOEXW::default();
+        monitor_info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut monitor_info.monitorInfo).as_bool() {
+            return fallback_display_info();
+        }
+        let gdi_name = monitor_info.szDevice;
+
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            != NO_ERROR
+        {
+            return fallback_display_info();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        ) != NO_ERROR
+        {
+            return fallback_display_info();
+        }
+        paths.truncate(path_count as usize);
+
+        for path in &paths {
+            let mut source_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source_name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source_name.header.adapterId = path.sourceInfo.adapterId;
+            source_name.header.id = path.sourceInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut source_name.header) != 0 {
+                continue;
+            }
+            if !wide_eq_until_nul(&source_name.viewGdiDeviceName, &gdi_name) {
+                continue;
+            }
+
+            let mut adv = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+            adv.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            adv.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+            adv.header.adapterId = path.targetInfo.adapterId;
+            adv.header.id = path.targetInfo.id;
+            let adv_ok = DisplayConfigGetDeviceInfo(&mut adv.header) == 0;
+
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            white.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+            white.header.adapterId = path.targetInfo.adapterId;
+            white.header.id = path.targetInfo.id;
+            let white_ok = DisplayConfigGetDeviceInfo(&mut white.header) == 0;
+
+            let bitfield = if adv_ok {
+                adv.Anonymous.Anonymous._bitfield
+            } else {
+                0
+            };
+            let hdr_supported = (bitfield & 1) != 0;
+            let hdr_enabled = (bitfield & 2) != 0;
+            let bits_per_channel = if adv_ok && adv.bitsPerColorChannel > 0 {
+                adv.bitsPerColorChannel
+            } else {
+                8
+            };
+            let sdr_white_nits = if white_ok && white.SDRWhiteLevel > 0 {
+                ((white.SDRWhiteLevel as f32 / 1000.0) * 80.0).clamp(80.0, 480.0)
+            } else {
+                80.0
+            };
+            return DisplayHdrInfo {
+                hdr_supported,
+                hdr_enabled,
+                bits_per_channel,
+                sdr_white_nits,
+            };
+        }
+    }
+    fallback_display_info()
+}
+
+#[cfg(not(windows))]
+pub fn query_window_display_hdr(_hwnd_raw: isize) -> DisplayHdrInfo {
+    fallback_display_info()
+}
+
+#[cfg(windows)]
+fn wide_eq_until_nul(a: &[u16], b: &[u16]) -> bool {
+    let end_a = a.iter().position(|&c| c == 0).unwrap_or(a.len());
+    let end_b = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    a[..end_a]
+        .iter()
+        .zip(b[..end_b].iter())
+        .all(|(&x, &y)| x == y)
+        && end_a == end_b
+}
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+pub struct HdrViewport {
+    gpu: Arc<GpuContext>,
+    hwnd: windows::Win32::Foundation::HWND,
+    /// Kept in an Option so Drop can release the swap chain before DestroyWindow.
+    surface: Option<wgpu::Surface<'static>>,
+    config: wgpu::SurfaceConfiguration,
+    is_hdr_surface: bool,
+    display_info: DisplayHdrInfo,
+    pipeline_bgl: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipeline: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    sampler: wgpu::Sampler,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: Option<wgpu::BindGroup>,
+    textures: Option<PreviewTextures>,
+    metadata: GainMapMetadata,
+    sdr_mat: [f32; 9],
+    hdr_mat: [f32; 9],
+    image_aspect: f32,
+    visible: bool,
+    bounds: (i32, i32, u32, u32),
+    last_hdr_check: std::time::Instant,
+}
+
+#[cfg(windows)]
+struct PreviewTextures {
+    _sdr: wgpu::Texture,
+    _hdr: wgpu::Texture,
+    _gm: wgpu::Texture,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PreviewParams {
+    dims: [f32; 4],
+    mode: [f32; 4],
+    gain_min: [f32; 4],
+    gain_max: [f32; 4],
+    inv_gamma: [f32; 4],
+    off_sdr: [f32; 4],
+    off_hdr: [f32; 4],
+    mat_sdr0: [f32; 4],
+    mat_sdr1: [f32; 4],
+    mat_sdr2: [f32; 4],
+    mat_hdr0: [f32; 4],
+    mat_hdr1: [f32; 4],
+    mat_hdr2: [f32; 4],
+}
+
+#[cfg(windows)]
+fn choose_surface_config(
+    caps: &wgpu::SurfaceCapabilities,
+    display: DisplayHdrInfo,
+    width: u32,
+    height: u32,
+) -> (wgpu::SurfaceConfiguration, bool) {
+    let hdr_fmt = caps
+        .format_capabilities
+        .iter()
+        .find(|fc| fc.format == wgpu::TextureFormat::Rgba16Float)
+        .copied();
+    let has_extended_linear = hdr_fmt
+        .map(|fc| {
+            fc.color_spaces
+                .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+        })
+        .unwrap_or(false);
+    let auto_hdr = caps.formats.contains(&wgpu::TextureFormat::Rgba16Float);
+    let use_hdr = display.hdr_enabled && hdr_fmt.is_some() && (has_extended_linear || auto_hdr);
+    let (format, color_space) = if use_hdr {
+        let cs = if has_extended_linear {
+            wgpu::SurfaceColorSpace::ExtendedSrgbLinear
+        } else {
+            wgpu::SurfaceColorSpace::Auto
+        };
+        (wgpu::TextureFormat::Rgba16Float, cs)
+    } else {
+        let format = if caps.formats.contains(&wgpu::TextureFormat::Bgra8UnormSrgb) {
+            wgpu::TextureFormat::Bgra8UnormSrgb
+        } else {
+            caps.formats
+                .iter()
+                .copied()
+                .find(|f| {
+                    matches!(
+                        f,
+                        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                    )
+                })
+                .or_else(|| caps.formats.first().copied())
+                .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb)
+        };
+        (format, wgpu::SurfaceColorSpace::Srgb)
+    };
+    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+        wgpu::PresentMode::Fifo
+    } else {
+        caps.present_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::PresentMode::Fifo)
+    };
+    let alpha_mode = caps
+        .alpha_modes
+        .first()
+        .copied()
+        .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+    (
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+        },
+        use_hdr,
+    )
+}
+
+#[cfg(windows)]
+fn create_preview_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("hdr-preview-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(windows)]
+fn upload_rgba8_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> wgpu::Texture {
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let padded_row = (width_usize * 4).div_ceil(256) * 256;
+    let mut padded = vec![0u8; padded_row * height_usize];
+    padded
+        .par_chunks_mut(padded_row)
+        .enumerate()
+        .for_each(|(y, row_out)| {
+            let src = &rgba[y * width_usize * 4..(y + 1) * width_usize * 4];
+            row_out[..src.len()].copy_from_slice(src);
+        });
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &padded,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row as u32),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
+}
+
+#[cfg(windows)]
+impl HdrViewport {
+    pub fn new(gpu: Arc<GpuContext>, parent_hwnd: isize) -> Result<Self> {
+        use std::ffi::c_void;
+        use std::num::NonZeroIsize;
+        use std::sync::Once;
+
+        use raw_window_handle::{
+            RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
+        };
+        use windows::Win32::Foundation::{HINSTANCE, HWND};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CS_HREDRAW, CS_VREDRAW, CreateWindowExW, HCURSOR, IDC_ARROW, LoadCursorW,
+            RegisterClassExW, WINDOW_EX_STYLE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+        };
+        use windows::core::PCWSTR;
+
+        static REGISTER_ONCE: Once = Once::new();
+
+        if parent_hwnd == 0 {
+            bail!("Invalid parent HWND");
+        }
+
+        let (hwnd, hinstance) = unsafe {
+            let module = GetModuleHandleW(None)
+                .map_err(|e| anyhow::anyhow!("GetModuleHandleW failed: {e}"))?;
+            let hinstance = HINSTANCE(module.0);
+            REGISTER_ONCE.call_once(|| {
+                let class_name = wide("UltraHdrViewportChild");
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(viewport_wnd_proc),
+                    hInstance: hinstance,
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or(HCURSOR(std::ptr::null_mut())),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
+            });
+
+            let class_name = wide("UltraHdrViewportChild");
+            let title = wide("");
+            let parent = HWND(parent_hwnd as *mut c_void);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_CHILD | WS_CLIPSIBLINGS,
+                0,
+                0,
+                1,
+                1,
+                Some(parent),
+                None,
+                Some(hinstance),
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("CreateWindowExW failed: {e}"))?;
+            (hwnd, hinstance)
+        };
+
+        let hwnd_nz =
+            NonZeroIsize::new(hwnd.0 as isize).context("Child window produced null HWND")?;
+        let mut raw_window_handle = Win32WindowHandle::new(hwnd_nz);
+        raw_window_handle.hinstance = NonZeroIsize::new(hinstance.0 as isize);
+        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
+            raw_window_handle: RawWindowHandle::Win32(raw_window_handle),
+        };
+        let surface: wgpu::Surface<'static> = unsafe {
+            gpu.instance
+                .create_surface_unsafe(target)
+                .map_err(|e| anyhow::anyhow!("create_surface_unsafe failed: {e}"))
+        }?;
+
+        let caps = surface.get_capabilities(&gpu.adapter);
+        if caps.formats.is_empty() && caps.format_capabilities.is_empty() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            }
+            bail!("GPU adapter cannot present to the child viewport window");
+        }
+        let display_info = query_window_display_hdr(hwnd.0 as isize);
+        let (config, is_hdr_surface) = choose_surface_config(&caps, display_info, 1, 1);
+
+        let device = &gpu.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hdr-preview-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("hdr_preview.wgsl").into()),
+        });
+        let pipeline_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hdr-preview-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hdr-preview-layout"),
+            bind_group_layouts: &[Some(&pipeline_bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = create_preview_pipeline(device, &shader, &pipeline_layout, config.format);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hdr-preview-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr-preview-uniform"),
+            size: std::mem::size_of::<PreviewParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        surface.configure(device, &config);
+
+        Ok(Self {
+            gpu,
+            hwnd,
+            surface: Some(surface),
+            config,
+            is_hdr_surface,
+            display_info,
+            pipeline_bgl,
+            pipeline_layout,
+            pipeline,
+            shader,
+            sampler,
+            uniform_buffer,
+            bind_group: None,
+            textures: None,
+            metadata: GainMapMetadata {
+                gain_map_min: [0.0; 3],
+                gain_map_max: [0.0; 3],
+                gamma: [1.0; 3],
+                offset_sdr: [0.0; 3],
+                offset_hdr: [0.0; 3],
+                hdr_capacity_min: 0.0,
+                hdr_capacity_max: 0.0,
+                use_base_color_space: true,
+                backward_direction: false,
+            },
+            sdr_mat: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            hdr_mat: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            image_aspect: 1.0,
+            visible: false,
+            bounds: (0, 0, 0, 0),
+            last_hdr_check: std::time::Instant::now(),
+        })
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNA, ShowWindow};
+            let cmd = if visible { SW_SHOWNA } else { SW_HIDE };
+            let _ = ShowWindow(self.hwnd, cmd);
+        }
+    }
+
+    pub fn sync_bounds(&mut self, x: i32, y: i32, w: u32, h: u32) -> DisplayHdrInfo {
+        let w = w.max(1);
+        let h = h.max(1);
+        let moved = self.bounds != (x, y, w, h);
+        if moved {
+            self.bounds = (x, y, w, h);
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+                };
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    x,
+                    y,
+                    w as i32,
+                    h as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        let now = std::time::Instant::now();
+        let should_query = moved
+            || now.duration_since(self.last_hdr_check) >= std::time::Duration::from_millis(500);
+        if should_query {
+            self.last_hdr_check = now;
+            let new_info = query_window_display_hdr(self.hwnd.0 as isize);
+            let info_changed = new_info != self.display_info;
+            if info_changed {
+                self.display_info = new_info;
+            }
+            if info_changed || self.config.width != w || self.config.height != h {
+                self.configure_surface_for(w, h);
+            }
+        }
+        self.display_info
+    }
+
+    fn configure_surface_for(&mut self, width: u32, height: u32) {
+        let Some(surface) = self.surface.as_ref() else {
+            return;
+        };
+        let caps = surface.get_capabilities(&self.gpu.adapter);
+        if caps.formats.is_empty() && caps.format_capabilities.is_empty() {
+            return;
+        }
+        let (config, is_hdr_surface) =
+            choose_surface_config(&caps, self.display_info, width, height);
+        let format_changed =
+            config.format != self.config.format || config.color_space != self.config.color_space;
+        surface.configure(&self.gpu.device, &config);
+        self.config = config;
+        self.is_hdr_surface = is_hdr_surface;
+        if format_changed {
+            self.pipeline = create_preview_pipeline(
+                &self.gpu.device,
+                &self.shader,
+                &self.pipeline_layout,
+                self.config.format,
+            );
+        }
+    }
+
+    pub fn upload_preview(&mut self, decoded: &DecodedPreview) {
+        let device = &self.gpu.device;
+        let queue = &self.gpu.queue;
+        let sdr_tex = upload_rgba8_texture(
+            device,
+            queue,
+            "preview-sdr-base",
+            decoded.width,
+            decoded.height,
+            &decoded.sdr_base,
+        );
+        let hdr_tex = upload_rgba8_texture(
+            device,
+            queue,
+            "preview-hdr-base",
+            decoded.width,
+            decoded.height,
+            &decoded.hdr_base,
+        );
+        let gm_tex = upload_rgba8_texture(
+            device,
+            queue,
+            "preview-gain-map",
+            decoded.gm_width,
+            decoded.gm_height,
+            &decoded.gain_map,
+        );
+        let sdr_view = sdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let gm_view = gm_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr-preview-bind-group"),
+            layout: &self.pipeline_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&sdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&gm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        self.textures = Some(PreviewTextures {
+            _sdr: sdr_tex,
+            _hdr: hdr_tex,
+            _gm: gm_tex,
+        });
+        self.bind_group = Some(bind_group);
+        self.metadata = decoded.metadata;
+        self.sdr_mat = gamut_matrix(decoded.sdr_gamut, ColorGamut::Srgb);
+        self.hdr_mat = gamut_matrix(decoded.hdr_gamut, ColorGamut::Srgb);
+        self.image_aspect = decoded.width as f32 / decoded.height.max(1) as f32;
+    }
+
+    pub fn render(&mut self, mode: PreviewMode, split_pos: f32) {
+        if !self.visible || self.bind_group.is_none() {
+            return;
+        }
+        let width = self.config.width.max(1);
+        let height = self.config.height.max(1);
+        let mode_code = match mode {
+            PreviewMode::Sdr => 0.0,
+            PreviewMode::Hdr => 1.0,
+            PreviewMode::Split => 2.0,
+            PreviewMode::GainMap => 3.0,
+        };
+        let sdr_white_scale = (self.display_info.sdr_white_nits / 80.0).clamp(1.0, 6.0);
+        let meta = self.metadata;
+        let inv_gamma = meta
+            .gamma
+            .map(|g| if g.abs() > 1e-12 { 1.0 / g } else { 1.0 });
+        let params = PreviewParams {
+            dims: [
+                width as f32,
+                height as f32,
+                width as f32 / height as f32,
+                self.image_aspect.max(0.01),
+            ],
+            mode: [
+                split_pos.clamp(0.0, 1.0),
+                if self.is_hdr_surface { 1.0 } else { 0.0 },
+                sdr_white_scale,
+                mode_code,
+            ],
+            gain_min: [
+                meta.gain_map_min[0],
+                meta.gain_map_min[1],
+                meta.gain_map_min[2],
+                0.0,
+            ],
+            gain_max: [
+                meta.gain_map_max[0],
+                meta.gain_map_max[1],
+                meta.gain_map_max[2],
+                0.0,
+            ],
+            inv_gamma: [inv_gamma[0], inv_gamma[1], inv_gamma[2], 0.0],
+            off_sdr: [
+                meta.offset_sdr[0],
+                meta.offset_sdr[1],
+                meta.offset_sdr[2],
+                0.0,
+            ],
+            off_hdr: [
+                meta.offset_hdr[0],
+                meta.offset_hdr[1],
+                meta.offset_hdr[2],
+                0.0,
+            ],
+            mat_sdr0: [self.sdr_mat[0], self.sdr_mat[1], self.sdr_mat[2], 0.0],
+            mat_sdr1: [self.sdr_mat[3], self.sdr_mat[4], self.sdr_mat[5], 0.0],
+            mat_sdr2: [self.sdr_mat[6], self.sdr_mat[7], self.sdr_mat[8], 0.0],
+            mat_hdr0: [self.hdr_mat[0], self.hdr_mat[1], self.hdr_mat[2], 0.0],
+            mat_hdr1: [self.hdr_mat[3], self.hdr_mat[4], self.hdr_mat[5], 0.0],
+            mat_hdr2: [self.hdr_mat[6], self.hdr_mat[7], self.hdr_mat[8], 0.0],
+        };
+        self.gpu
+            .queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&params));
+
+        let mut frame = None;
+        for attempt in 0..2 {
+            let Some(surface) = self.surface.as_ref() else {
+                return;
+            };
+            match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                    frame = Some(f);
+                    break;
+                }
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    if attempt == 0 {
+                        self.configure_surface_for(width, height);
+                    } else {
+                        return;
+                    }
+                }
+                wgpu::CurrentSurfaceTexture::Timeout
+                | wgpu::CurrentSurfaceTexture::Occluded
+                | wgpu::CurrentSurfaceTexture::Validation => return,
+            }
+        }
+        let Some(frame) = frame else {
+            return;
+        };
+        let Some(bind_group) = self.bind_group.as_ref() else {
+            return;
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hdr-preview-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr-preview-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.gpu.queue.submit(Some(encoder.finish()));
+        self.gpu.queue.present(frame);
+    }
+
+    pub fn display_info(&self) -> DisplayHdrInfo {
+        self.display_info
+    }
+
+    pub fn is_hdr_surface(&self) -> bool {
+        self.is_hdr_surface
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HdrViewport {
+    fn drop(&mut self) {
+        self.bind_group = None;
+        self.textures = None;
+        // Drop the swap chain before destroying the HWND it presents to.
+        self.surface = None;
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn viewport_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, HTTRANSPARENT, WM_ERASEBKGND, WM_NCHITTEST,
+    };
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(not(windows))]
+pub struct HdrViewport {
+    _private: (),
+}
+
+#[cfg(not(windows))]
+impl HdrViewport {
+    pub fn new(_gpu: Arc<GpuContext>, _parent_hwnd: isize) -> Result<Self> {
+        bail!("HDR viewport is only supported on Windows")
+    }
+
+    pub fn set_visible(&mut self, _visible: bool) {}
+
+    pub fn sync_bounds(&mut self, _x: i32, _y: i32, _w: u32, _h: u32) -> DisplayHdrInfo {
+        fallback_display_info()
+    }
+
+    pub fn upload_preview(&mut self, _decoded: &DecodedPreview) {}
+
+    pub fn render(&mut self, _mode: PreviewMode, _split_pos: f32) {}
+
+    pub fn display_info(&self) -> DisplayHdrInfo {
+        fallback_display_info()
+    }
+
+    pub fn is_hdr_surface(&self) -> bool {
+        false
+    }
+}

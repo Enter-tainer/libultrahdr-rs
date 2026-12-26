@@ -1,5 +1,6 @@
 [workspace]
 members = ["ultrahdr-sys", "ultrahdr", "ultrahdr-bake"]
+exclude = ["ultrahdr-desktop"]
 resolver = "2"
 
 [workspace.package]
