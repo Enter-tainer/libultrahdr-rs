@@ -10,10 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gpui_kit::component::Disableable;
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable, Icon, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
@@ -28,13 +29,13 @@ use crate::hdr_viewport::{
 };
 use crate::scanner::{DetectedPair, ScanReport, compute_output_path, scan_inputs};
 
-const COL_CANVAS: u32 = 0x0B0C0E;
-const COL_SIDEBAR: u32 = 0x131519;
-const COL_CARD: u32 = 0x1B1E24;
-const COL_HOVER: u32 = 0x232730;
-const COL_BORDER: u32 = 0x272B35;
+const COL_CANVAS: u32 = 0x090A0D;
+const COL_SIDEBAR: u32 = 0x101216;
+const COL_CARD: u32 = 0x161920;
+const COL_HOVER: u32 = 0x1E222B;
+const COL_BORDER: u32 = 0x222631;
 const COL_TEXT: u32 = 0xF3F4F6;
-const COL_SECONDARY: u32 = 0x9CA3AF;
+const COL_SECONDARY: u32 = 0xA1A8B6;
 const COL_MUTED: u32 = 0x6B7280;
 const COL_AMBER: u32 = 0xF59E0B;
 const COL_BLUE: u32 = 0x3B82F6;
@@ -133,28 +134,24 @@ fn action_button(
     disabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    action_button_with_icon(id, None, label, kind, disabled, on_click)
+}
+
+fn action_button_with_icon(
+    id: impl Into<ElementId>,
+    icon: Option<LucideIcon>,
+    label: impl Into<SharedString>,
+    kind: BtnKind,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let label: SharedString = label.into();
-    let (bg, hover_bg, fg, border) = match kind {
-        BtnKind::Primary => (rgb(COL_BLUE), rgb(0x2563EB), rgb(0xFFFFFF), rgb(COL_BLUE)),
-        BtnKind::Danger => (rgb(COL_RED), rgb(0xDC2626), rgb(0xFFFFFF), rgb(COL_RED)),
-        BtnKind::Outline => (
-            rgb(COL_CARD),
-            rgb(COL_HOVER),
-            rgb(COL_TEXT),
-            rgb(COL_BORDER),
-        ),
-        BtnKind::Ghost => (
-            rgb(COL_SIDEBAR),
-            rgb(COL_HOVER),
-            rgb(COL_SECONDARY),
-            rgb(COL_SIDEBAR),
-        ),
-        BtnKind::Amber => (
-            rgb(COL_AMBER),
-            rgb(0xD97706),
-            rgb(COL_CANVAS),
-            rgb(COL_AMBER),
-        ),
+    let (bg, hover_bg, fg) = match kind {
+        BtnKind::Primary => (rgb(COL_BLUE), rgb(0x2563EB), rgb(0xFFFFFF)),
+        BtnKind::Danger => (rgb(COL_RED), rgb(0xDC2626), rgb(0xFFFFFF)),
+        BtnKind::Outline => (rgb(COL_CARD), rgb(COL_HOVER), rgb(COL_TEXT)),
+        BtnKind::Ghost => (rgb(COL_SIDEBAR), rgb(COL_HOVER), rgb(COL_SECONDARY)),
+        BtnKind::Amber => (rgb(COL_AMBER), rgb(0xD97706), rgb(COL_CANVAS)),
     };
     let mut el = div()
         .id(id)
@@ -162,16 +159,17 @@ fn action_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap_1p5()
         .h(px(28.))
-        .px(px(10.))
-        .rounded_md()
-        .border_1()
-        .border_color(border)
+        .px(px(11.))
+        .rounded_lg()
         .bg(bg)
         .text_color(fg)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
+        .when_some(icon, |this, ic| {
+            this.child(Icon::new(ic).size(px(13.)).text_color(fg))
+        })
         .child(label)
         .when(disabled, |this| this.opacity(0.4))
         .when(!disabled, |this| {
@@ -183,16 +181,86 @@ fn action_button(
     el.into_any_element()
 }
 
-fn badge(label: impl Into<SharedString>, fg: Rgba, bg: Rgba) -> AnyElement {
-    let label: SharedString = label.into();
-    div()
+fn seg_button(
+    id: impl Into<ElementId>,
+    icon: Option<LucideIcon>,
+    label: &'static str,
+    active: bool,
+    amber: bool,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let (bg, fg) = if active {
+        if amber {
+            (rgb(COL_AMBER), rgb(COL_CANVAS))
+        } else {
+            (rgb(0x262B36), rgb(COL_TEXT))
+        }
+    } else {
+        (rgb(COL_CARD), rgb(COL_SECONDARY))
+    };
+    let mut el = div()
+        .id(id)
+        .flex()
         .flex_none()
-        .px(px(6.))
-        .py(px(2.))
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .h(px(26.))
+        .px(px(10.))
         .rounded_md()
         .bg(bg)
         .text_color(fg)
         .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .when_some(icon, |this, ic| {
+            this.child(Icon::new(ic).size(px(12.5)).text_color(fg))
+        })
+        .child(label)
+        .when(disabled, |this| this.opacity(0.4))
+        .when(!disabled && !active, |this| {
+            this.cursor_pointer()
+                .hover(|style| style.bg(rgb(COL_HOVER)).text_color(rgb(COL_TEXT)))
+        })
+        .when(!disabled && active, |this| this.cursor_pointer());
+    if !disabled {
+        el = el.on_click(on_click);
+    }
+    el.into_any_element()
+}
+
+fn badge(label: impl Into<SharedString>, fg: Rgba, bg: Rgba) -> AnyElement {
+    let label: SharedString = label.into();
+    div()
+        .flex_none()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .child(label)
+        .into_any_element()
+}
+
+fn icon_badge(icon: LucideIcon, label: impl Into<SharedString>, fg: Rgba, bg: Rgba) -> AnyElement {
+    let label: SharedString = label.into();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px(px(8.))
+        .py(px(2.5))
+        .rounded_full()
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .child(Icon::new(icon).size(px(12.)).text_color(fg))
         .child(label)
         .into_any_element()
 }
@@ -236,6 +304,7 @@ pub struct StudioApp {
     output_dir: Option<PathBuf>,
     config: BakeConfig,
     skip_existing: bool,
+    use_gpu_bake: bool,
     rows: Vec<PairRow>,
     selected_index: Option<usize>,
     mode: PreviewMode,
@@ -326,6 +395,7 @@ impl StudioApp {
             output_dir: None,
             config: BakeConfig::default(),
             skip_existing: true,
+            use_gpu_bake: false,
             rows: Vec::new(),
             selected_index: None,
             mode: PreviewMode::Hdr,
@@ -831,7 +901,11 @@ impl StudioApp {
         }
 
         let cfg = self.config;
-        let gpu = self.gpu.clone();
+        let gpu = if self.use_gpu_bake {
+            self.gpu.clone()
+        } else {
+            None
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
         self.is_baking = true;
@@ -1055,86 +1129,104 @@ impl StudioApp {
         let info = self.display_info.get();
         let gpu_label = self.gpu_label.clone();
 
-        let engine_badge = badge(gpu_label, rgb(0xBFDBFE), rgb(0x1E293B));
+        let engine_badge = icon_badge(LucideIcon::Cpu, gpu_label, rgb(0x93C5FD), rgb(0x172033));
         let display_badge = if info.hdr_enabled {
-            badge(
+            icon_badge(
+                LucideIcon::Sun,
                 format!(
                     "HDR {}-bit 实景 · 白点 {:.0} nit",
                     info.bits_per_channel, info.sdr_white_nits
                 ),
                 rgb(COL_AMBER),
-                rgb(0x3A2A0B),
+                rgb(0x2B200B),
             )
         } else {
-            badge("SDR 显示器", rgb(COL_MUTED), rgb(COL_CARD))
+            icon_badge(LucideIcon::Sun, "SDR 显示器", rgb(COL_MUTED), rgb(COL_CARD))
         };
 
         let has_roots = !self.input_roots.is_empty();
 
         div()
             .flex_none()
-            .h(px(52.))
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_4()
+            .flex_col()
             .bg(rgb(COL_SIDEBAR))
             .border_b_1()
             .border_color(rgb(COL_BORDER))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COL_TEXT))
-                            .child("UltraHDR 暗房"),
-                    )
-                    .child(engine_badge)
-                    .child(display_badge),
+                TitleBar::new().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl_2()
+                        .child(
+                            Icon::new(LucideIcon::Sparkles)
+                                .size(px(14.))
+                                .text_color(rgb(COL_AMBER)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(COL_TEXT))
+                                .child("UltraHDR 暗房"),
+                        )
+                        .child(engine_badge)
+                        .child(display_badge),
+                ),
             )
             .child(
                 div()
+                    .h(px(44.))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(action_button(
-                        "open-folder",
-                        "打开文件夹",
-                        BtnKind::Outline,
-                        is_baking,
-                        cx.listener(|this, _, _, cx| this.prompt_add_folder(cx)),
-                    ))
-                    .child(action_button(
-                        "add-files",
-                        "添加图片",
-                        BtnKind::Outline,
-                        is_baking,
-                        cx.listener(|this, _, _, cx| this.prompt_add_files(cx)),
-                    ))
-                    .child(action_button(
-                        "rescan",
-                        "重新扫描",
-                        BtnKind::Outline,
-                        is_baking || is_scanning || !has_roots,
-                        cx.listener(|this, _, _, cx| this.start_scan(cx)),
-                    ))
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(action_button_with_icon(
+                                "open-folder",
+                                Some(LucideIcon::FolderOpen),
+                                "打开文件夹",
+                                BtnKind::Outline,
+                                is_baking,
+                                cx.listener(|this, _, _, cx| this.prompt_add_folder(cx)),
+                            ))
+                            .child(action_button_with_icon(
+                                "add-files",
+                                Some(LucideIcon::Image),
+                                "添加图片",
+                                BtnKind::Outline,
+                                is_baking,
+                                cx.listener(|this, _, _, cx| this.prompt_add_files(cx)),
+                            ))
+                            .child(action_button_with_icon(
+                                "rescan",
+                                Some(LucideIcon::RefreshCw),
+                                "重新扫描",
+                                BtnKind::Ghost,
+                                is_baking || is_scanning || !has_roots,
+                                cx.listener(|this, _, _, cx| this.start_scan(cx)),
+                            )),
+                    )
                     .child(if is_baking {
-                        action_button(
+                        action_button_with_icon(
                             "bake-action",
+                            Some(LucideIcon::Square),
                             "停止导出",
                             BtnKind::Danger,
                             false,
                             cx.listener(|this, _, _, cx| this.start_or_cancel_bake(cx)),
                         )
                     } else {
-                        action_button(
+                        action_button_with_icon(
                             "bake-action",
+                            Some(LucideIcon::Play),
                             format!("开始导出 ({selected_count})"),
                             BtnKind::Primary,
                             selected_count == 0 || is_scanning,
@@ -1249,20 +1341,27 @@ impl StudioApp {
                     RowStatus::Failed(_) => ("失败".to_string(), rgb(COL_RED), rgb(0x3A1214)),
                 };
 
+                let thumb_icon_color = if is_selected_row {
+                    rgb(COL_AMBER)
+                } else if matches!(row.status, RowStatus::Done(_)) {
+                    rgb(COL_GREEN)
+                } else {
+                    rgb(COL_MUTED)
+                };
                 let row_el = div()
                     .id(("pair-row", idx))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .px_3()
+                    .px_2p5()
                     .py_2()
-                    .rounded_md()
-                    .border_1()
+                    .rounded_lg()
+                    .border_l_2()
                     .border_color(if is_selected_row {
                         rgb(COL_AMBER)
                     } else {
-                        rgb(COL_BORDER)
+                        rgb(COL_SIDEBAR)
                     })
                     .bg(if is_selected_row {
                         rgb(COL_HOVER)
@@ -1278,7 +1377,7 @@ impl StudioApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_2p5()
                             .min_w_0()
                             .child(
                                 Checkbox::new(("row-check", idx))
@@ -1294,6 +1393,22 @@ impl StudioApp {
                             )
                             .child(
                                 div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .rounded_md()
+                                    .bg(rgb(COL_CANVAS))
+                                    .child(
+                                        Icon::new(LucideIcon::Image)
+                                            .size(px(15.))
+                                            .text_color(thumb_icon_color),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -1302,10 +1417,10 @@ impl StudioApp {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap_1p5()
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(COL_TEXT))
                                                     .truncate()
@@ -1334,7 +1449,7 @@ impl StudioApp {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(310.))
+            .w(px(330.))
             .h_full()
             .bg(rgb(COL_SIDEBAR))
             .border_r_1()
@@ -1450,15 +1565,17 @@ impl StudioApp {
         let split_pos = self.split_pos;
         let output_source = self.preview_source == PreviewSource::Output;
 
-        let mode_button = |label: &'static str, id: &'static str, target: PreviewMode| {
-            action_button(
+        let mode_button = |icon: LucideIcon,
+                           label: &'static str,
+                           id: &'static str,
+                           target: PreviewMode,
+                           amber: bool| {
+            seg_button(
                 id,
+                Some(icon),
                 label,
-                if mode == target {
-                    BtnKind::Amber
-                } else {
-                    BtnKind::Outline
-                },
+                mode == target,
+                amber,
                 !has_selection,
                 cx.listener(move |this, _, _, cx| {
                     this.mode = target;
@@ -1472,15 +1589,16 @@ impl StudioApp {
             div()
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .child(action_button(
+                .gap_0p5()
+                .p(px(2.))
+                .rounded_lg()
+                .bg(rgb(COL_CARD))
+                .child(seg_button(
                     "source-output",
+                    None,
                     "已导出成片",
-                    if output_source {
-                        BtnKind::Amber
-                    } else {
-                        BtnKind::Outline
-                    },
+                    output_source,
+                    false,
                     !has_selection,
                     cx.listener(|this, _, _, cx| {
                         if this.preview_source != PreviewSource::Output {
@@ -1490,14 +1608,12 @@ impl StudioApp {
                         cx.notify();
                     }),
                 ))
-                .child(action_button(
+                .child(seg_button(
                     "source-hdr",
+                    None,
                     "源 HDR",
-                    if output_source {
-                        BtnKind::Outline
-                    } else {
-                        BtnKind::Amber
-                    },
+                    !output_source,
+                    false,
                     !has_selection,
                     cx.listener(|this, _, _, cx| {
                         if this.preview_source != PreviewSource::SourceHdr {
@@ -1519,12 +1635,12 @@ impl StudioApp {
 
         let control_bar = div()
             .flex_none()
-            .h(px(44.))
+            .h(px(46.))
             .flex()
             .items_center()
             .justify_between()
             .gap_3()
-            .px_3()
+            .px_4()
             .bg(rgb(COL_SIDEBAR))
             .border_b_1()
             .border_color(rgb(COL_BORDER))
@@ -1532,12 +1648,44 @@ impl StudioApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .child(mode_button("HDR", "mode-hdr", PreviewMode::Hdr))
-                    .child(mode_button("SDR", "mode-sdr", PreviewMode::Sdr))
-                    .child(mode_button("分屏对比", "mode-split", PreviewMode::Split))
-                    .child(mode_button("增益图", "mode-gainmap", PreviewMode::GainMap))
-                    .child(div().w(px(1.)).h(px(16.)).bg(rgb(COL_BORDER)))
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .p(px(2.))
+                            .rounded_lg()
+                            .bg(rgb(COL_CARD))
+                            .child(mode_button(
+                                LucideIcon::Sun,
+                                "HDR",
+                                "mode-hdr",
+                                PreviewMode::Hdr,
+                                true,
+                            ))
+                            .child(mode_button(
+                                LucideIcon::Contrast,
+                                "SDR",
+                                "mode-sdr",
+                                PreviewMode::Sdr,
+                                false,
+                            ))
+                            .child(mode_button(
+                                LucideIcon::Columns2,
+                                "分屏对比",
+                                "mode-split",
+                                PreviewMode::Split,
+                                false,
+                            ))
+                            .child(mode_button(
+                                LucideIcon::Layers,
+                                "增益图",
+                                "mode-gainmap",
+                                PreviewMode::GainMap,
+                                false,
+                            )),
+                    )
                     .child(source_controls),
             )
             .child(
@@ -1950,6 +2098,102 @@ impl StudioApp {
             ));
         }
 
+        let mut peak_row = div().flex().items_center().gap_1();
+        for (idx, (label, peak_opt)) in [
+            ("自动", None),
+            ("1000", Some(1000.0f32)),
+            ("1600", Some(1600.0f32)),
+            ("2000", Some(2000.0f32)),
+            ("4000", Some(4000.0f32)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = match (cfg.target_peak_nits, peak_opt) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < 1.0,
+                _ => false,
+            };
+            peak_row = peak_row.child(action_button(
+                ("peak", idx),
+                label,
+                if active {
+                    BtnKind::Amber
+                } else {
+                    BtnKind::Outline
+                },
+                is_baking,
+                cx.listener(move |this, _, _, cx| {
+                    this.config.target_peak_nits = peak_opt;
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let selected_idx = self.selected_index.filter(|&i| i < self.rows.len());
+        let selected_count = self.rows.iter().filter(|r| r.selected).count();
+        let batch_est_total: usize = self
+            .rows
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| estimate_output_bytes(&r.pair.sdr.summary, &cfg).0)
+            .sum();
+
+        let estimate_card: AnyElement = if let Some(idx) = selected_idx {
+            let sdr_sum = &self.rows[idx].pair.sdr.summary;
+            let (est_total, est_gm) = estimate_output_bytes(sdr_sum, &cfg);
+            let delta_pct = if sdr_sum.primary_size > 0 {
+                (est_gm as f64 / sdr_sum.primary_size as f64) * 100.0
+            } else {
+                0.0
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(COL_CARD))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_title("预估输出体积"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x93C5FD))
+                                .child(format!("约 {}", fmt_bytes(est_total))),
+                        ),
+                )
+                .child(meta_row(
+                    "增益图预估",
+                    format!("+{} (+{:.1}% vs SDR)", fmt_bytes(est_gm), delta_pct),
+                ))
+                .when(selected_count > 1, |this| {
+                    this.child(meta_row(
+                        "批量总预估",
+                        format!(
+                            "已选 {selected_count} 张 · 约 {}",
+                            fmt_bytes(batch_est_total)
+                        ),
+                    ))
+                })
+                .when(cfg.gainmap_quality >= 97, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(COL_AMBER))
+                            .child("Q97–100 会让增益图体积暴涨，画质提升微乎其微"),
+                    )
+                })
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
         let detail_section = div()
             .flex()
             .flex_col()
@@ -1986,6 +2230,19 @@ impl StudioApp {
             .child(
                 div()
                     .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(COL_SECONDARY))
+                            .child("目标峰值 (nit)"),
+                    )
+                    .child(peak_row),
+            )
+            .child(
+                div()
+                    .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -2007,13 +2264,15 @@ impl StudioApp {
             );
 
         let out_label = match &self.output_dir {
-            Some(dir) => dir.display().to_string(),
+            Some(dir) => file_name(dir),
             None => "与 SDR 原图同目录".to_string(),
         };
+        let has_gpu = self.gpu.is_some();
+        let use_gpu_bake = self.use_gpu_bake;
         let output_section = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_2p5()
             .child(section_title("输出规则"))
             .child(
                 div()
@@ -2036,6 +2295,42 @@ impl StudioApp {
                             })),
                     ),
             )
+            .when(has_gpu, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(COL_SECONDARY))
+                                        .child("使用 wgpu GPU 计算导出"),
+                                )
+                                .child(
+                                    Switch::new("gpu-bake-switch")
+                                        .checked(use_gpu_bake)
+                                        .disabled(is_baking)
+                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.use_gpu_bake = *checked;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(COL_MUTED))
+                                .child("默认 CPU Rayon 导出更快；HDR 预览始终使用 wgpu"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2053,16 +2348,18 @@ impl StudioApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(action_button(
+                            .child(action_button_with_icon(
                                 "pick-out-dir",
+                                Some(LucideIcon::FolderOpen),
                                 "更改",
                                 BtnKind::Outline,
                                 is_baking,
                                 cx.listener(|this, _, _, cx| this.prompt_output_dir(cx)),
                             ))
                             .when(has_custom_out, |this| {
-                                this.child(action_button(
+                                this.child(action_button_with_icon(
                                     "reset-out-dir",
+                                    Some(LucideIcon::RotateCcw),
                                     "重置",
                                     BtnKind::Ghost,
                                     is_baking,
@@ -2074,37 +2371,65 @@ impl StudioApp {
                     ),
             );
 
-        let selected_idx = self.selected_index.filter(|&i| i < self.rows.len());
         let current_info: AnyElement = if let Some(idx) = selected_idx {
             let row = &self.rows[idx];
             let match_by = if row.pair.matched_by_doc_id {
-                "DocID"
+                "XMP OriginalDocumentID"
             } else {
-                "文件名"
+                "文件名回退"
+            };
+            let sdr_gamut = row
+                .pair
+                .sdr
+                .summary
+                .gamut
+                .map(|g| g.short_label())
+                .unwrap_or("Unknown");
+            let existing_out_desc = match fs::metadata(&row.pair.output_path) {
+                Ok(meta) => {
+                    let sz = meta.len() as usize;
+                    let sdr_sz = row.pair.sdr.summary.file_size;
+                    let pct = if sdr_sz > 0 {
+                        ((sz as f64 - sdr_sz as f64) / sdr_sz as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    format!(
+                        "{} · {} ({:+.1}%)",
+                        file_name(&row.pair.output_path),
+                        fmt_bytes(sz),
+                        pct
+                    )
+                }
+                Err(_) => format!("{}（未导出）", file_name(&row.pair.output_path)),
             };
             let mut card = div()
                 .flex()
                 .flex_col()
                 .gap_1p5()
                 .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(COL_BORDER))
+                .rounded_lg()
                 .bg(rgb(COL_CARD))
                 .child(section_title("当前照片信息"))
                 .child(meta_row("配对依据", match_by.to_string()))
                 .child(meta_row(
                     "SDR 底图",
-                    row.pair.sdr.path.display().to_string(),
+                    format!(
+                        "{} · {} · {}",
+                        file_name(&row.pair.sdr.path),
+                        fmt_bytes(row.pair.sdr.summary.file_size),
+                        sdr_gamut,
+                    ),
                 ))
                 .child(meta_row(
                     "HDR 源图",
-                    row.pair.hdr.path.display().to_string(),
+                    format!(
+                        "{} · {}",
+                        file_name(&row.pair.hdr.path),
+                        fmt_bytes(row.pair.hdr.summary.file_size),
+                    ),
                 ))
-                .child(meta_row(
-                    "输出文件",
-                    row.pair.output_path.display().to_string(),
-                ));
+                .child(meta_row("输出文件", existing_out_desc));
             if self.preview_loading {
                 card = card.child(
                     div()
@@ -2215,12 +2540,30 @@ impl StudioApp {
                             .p_3()
                             .child(presets_section)
                             .child(detail_section)
+                            .child(estimate_card)
                             .child(output_section)
                             .child(current_info)
                             .child(result_card),
                     ),
             )
     }
+}
+
+fn estimate_output_bytes(sdr: &crate::jpeg::JpegSummary, cfg: &BakeConfig) -> (usize, usize) {
+    let scale = cfg.scale.max(1);
+    let gm_pixels = (sdr.width / scale).max(1) as f64 * (sdr.height / scale).max(1) as f64;
+    // Calibrated against real 3.5MP and 30MP camera exports with jpeg-encoder (4:4:4 vs 4:0:0).
+    let base_bpp = if cfg.multichannel { 0.39 } else { 0.085 };
+    let q = cfg.gainmap_quality as f64;
+    let q_factor = if q >= 98.0 {
+        1.0 + (q - 90.0) * 0.34
+    } else if q >= 90.0 {
+        1.0 + (q - 90.0) * 0.12
+    } else {
+        (1.0 - (90.0 - q) * 0.025).max(0.25)
+    };
+    let est_gm = (gm_pixels * base_bpp * q_factor).round() as usize;
+    (sdr.primary_size.saturating_add(est_gm), est_gm)
 }
 
 fn file_name(path: &Path) -> String {
@@ -2267,6 +2610,7 @@ impl Render for StudioApp {
             .flex()
             .flex_col()
             .size_full()
+            .font_family("Microsoft YaHei UI")
             .bg(rgb(COL_CANVAS))
             .text_color(rgb(COL_TEXT))
             .child(toolbar)

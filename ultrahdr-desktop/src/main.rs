@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 use ultrahdr_desktop::app::StudioApp;
@@ -18,13 +19,10 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
-            let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+            let bounds = Bounds::centered(None, size(px(1380.), px(880.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("UltraHDR 暗房".into()),
-                    ..Default::default()
-                }),
+                titlebar: Some(TitleBar::title_bar_options()),
                 ..Default::default()
             };
 
