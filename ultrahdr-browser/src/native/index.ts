@@ -14,6 +14,9 @@ export {
   encodeIso21496Metadata,
   muxUltraHdrJpeg,
   inspectJpegSummary,
+  inspectJpegHeaderQuick,
+  extractOriginalDocumentIdFromXmp,
   gamutLabel,
   type JpegSummary,
+  type QuickJpegInfo,
 } from "./jpeg";

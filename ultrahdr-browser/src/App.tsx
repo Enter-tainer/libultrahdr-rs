@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Download,
   Film,
+  FolderOpen,
   Image as ImageIcon,
   Loader2,
   Sparkles,
@@ -25,6 +26,7 @@ import { Label } from "./components/ui/label";
 import { Input } from "./components/ui/input";
 import { Button } from "./components/ui/button";
 import { Select } from "./components/ui/select";
+import { BatchFolderTab } from "./components/BatchFolderTab";
 import {
   useI18n,
   supportedLanguages,
@@ -35,7 +37,7 @@ import {
 import { gamutLabel, inspectJpegSummary, type JpegSummary } from "./native";
 import type { EngineKind, WorkerStatus } from "./types/worker";
 
-type Mode = "bake" | "motion";
+type Mode = "bake" | "batch" | "motion";
 type MediaKind = "jpeg" | "video" | "unknown";
 
 type StatusEntry = {
@@ -758,6 +760,10 @@ export default function App() {
             <TabsTrigger value="bake">
               <Wand2 className="mr-2 h-4 w-4" />
               {t("tabBake")}
+            </TabsTrigger>
+            <TabsTrigger value="batch">
+              <FolderOpen className="mr-2 h-4 w-4" />
+              {t("tabBatch")}
             </TabsTrigger>
             <TabsTrigger value="motion">
               <Film className="mr-2 h-4 w-4" />
@@ -1590,6 +1596,11 @@ export default function App() {
               </div>
             </CardContent>
           </Card>
+        </TabsContent>
+
+        {/* ===================== BATCH FOLDER TAB ===================== */}
+        <TabsContent value="batch">
+          <BatchFolderTab engine={engine} />
         </TabsContent>
       </Tabs>
     </div>

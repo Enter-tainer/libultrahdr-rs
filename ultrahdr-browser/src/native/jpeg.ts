@@ -1140,3 +1140,165 @@ export function muxUltraHdrJpeg(
     secondaryImage,
   ]);
 }
+
+export interface QuickJpegInfo {
+  width: number;
+  height: number;
+  fileSize: number;
+  subsampling: string;
+  gamut: ColorGamut | null;
+  hasGainMap: boolean;
+  originalDocumentId: string | null;
+}
+
+const DOC_ID_ATTR_RE = /OriginalDocumentID\s*=\s*["']([^"']+)["']/i;
+const DOC_ID_ELEM_RE =
+  /<[^>]*OriginalDocumentID[^>]*>\s*([^<\s][^<]*?)\s*<\/[^>]*OriginalDocumentID>/i;
+
+/**
+ * Extract Adobe Lightroom / XMP `OriginalDocumentID` from raw XMP XML text.
+ */
+export function extractOriginalDocumentIdFromXmp(xmp: string): string | null {
+  const attrMatch = DOC_ID_ATTR_RE.exec(xmp);
+  if (attrMatch && attrMatch[1].trim()) {
+    return attrMatch[1].trim();
+  }
+  const elemMatch = DOC_ID_ELEM_RE.exec(xmp);
+  if (elemMatch && elemMatch[1].trim()) {
+    return elemMatch[1].trim();
+  }
+  return null;
+}
+
+function decodeSubsamplingFromSof(payload: Uint8Array): string {
+  if (payload.length < 6) return "unknown";
+  const numComp = payload[5];
+  if (numComp === 1) return "4:0:0";
+  if (numComp < 3 || payload.length < 6 + numComp * 3) return "unknown";
+  const ySampling = payload[7];
+  const cbSampling = payload[10];
+  const crSampling = payload[13];
+  const yH = (ySampling >> 4) & 0x0f;
+  const yV = ySampling & 0x0f;
+  const cbH = (cbSampling >> 4) & 0x0f;
+  const cbV = cbSampling & 0x0f;
+  const crH = (crSampling >> 4) & 0x0f;
+  const crV = crSampling & 0x0f;
+  if (cbH !== crH || cbV !== crV || cbH === 0 || cbV === 0) return "unknown";
+  const hRatio = yH / cbH;
+  const vRatio = yV / cbV;
+  if (hRatio === 1 && vRatio === 1) return "4:4:4";
+  if (hRatio === 2 && vRatio === 1) return "4:2:2";
+  if (hRatio === 2 && vRatio === 2) return "4:2:0";
+  if (hRatio === 1 && vRatio === 2) return "4:4:0";
+  return `${yH}x${yV}`;
+}
+
+/**
+ * Fast header-only JPEG inspection (safe on a 256 KB prefix slice).
+ * Stops at SOS so large 30–60 MP folders can be scanned with minimal RAM.
+ * Returns `null` if the header wasn't complete within `bytes` (caller can fall back to full file).
+ */
+export function inspectJpegHeaderQuick(
+  bytes: Uint8Array,
+  fullFileSize: number,
+): QuickJpegInfo | null {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return null;
+  }
+
+  let pos = 2;
+  let width = 0;
+  let height = 0;
+  let subsampling = "unknown";
+  let hasGainMap = false;
+  let originalDocumentId: string | null = null;
+  let reachedSos = false;
+  const iccChunks: Array<{ seq: number; data: Uint8Array }> = [];
+
+  while (pos + 2 <= bytes.length) {
+    if (bytes[pos] !== 0xff) {
+      return null;
+    }
+    while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+    if (pos >= bytes.length) break;
+    const marker = bytes[pos++];
+
+    if (marker === 0xd9) break; // EOI
+    if (marker === 0xda) {
+      reachedSos = true;
+      break;
+    }
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+      continue;
+    }
+
+    if (pos + 2 > bytes.length) break;
+    const segLen = readU16BE(bytes, pos);
+    if (segLen < 2 || pos + segLen > bytes.length) {
+      // Truncated within prefix slice
+      break;
+    }
+    const payload = bytes.subarray(pos + 2, pos + segLen);
+    pos += segLen;
+
+    // SOF0 / SOF1 / SOF2
+    if (
+      (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) &&
+      payload.length >= 6
+    ) {
+      height = readU16BE(payload, 1);
+      width = readU16BE(payload, 3);
+      subsampling = decodeSubsamplingFromSof(payload);
+    } else if (marker === 0xe1 && startsWithAscii(payload, XMP_NAMESPACE)) {
+      const xmp = textDecoder.decode(payload.subarray(XMP_NAMESPACE.length));
+      if (!originalDocumentId) {
+        originalDocumentId = extractOriginalDocumentIdFromXmp(xmp);
+      }
+      if (
+        xmp.includes("hdrgm:Version") ||
+        xmp.includes('Semantic="GainMap"') ||
+        xmp.includes("Semantic='GainMap'") ||
+        xmp.includes("GainMap</")
+      ) {
+        hasGainMap = true;
+      }
+    } else if (marker === 0xe2) {
+      if (startsWithAscii(payload, ISO_NAMESPACE)) {
+        hasGainMap = true;
+      } else if (startsWithAscii(payload, MPF_SIGNATURE)) {
+        // MPF with multiple images typically indicates an embedded GainMap / secondary image
+        hasGainMap = true;
+      } else if (
+        startsWithAscii(payload, ICC_SIGNATURE) &&
+        payload.length > ICC_SIGNATURE.length + 2
+      ) {
+        const seq = payload[ICC_SIGNATURE.length];
+        iccChunks.push({
+          seq,
+          data: payload.subarray(ICC_SIGNATURE.length + 2),
+        });
+      }
+    }
+  }
+
+  if (!reachedSos || width === 0 || height === 0) {
+    return null;
+  }
+
+  let iccProfile: Uint8Array | null = null;
+  if (iccChunks.length > 0) {
+    iccChunks.sort((a, b) => a.seq - b.seq);
+    iccProfile = concatBytes(iccChunks.map((c) => c.data));
+  }
+
+  return {
+    width,
+    height,
+    fileSize: fullFileSize,
+    subsampling,
+    gamut: detectIccColorGamut(iccProfile),
+    hasGainMap,
+    originalDocumentId,
+  };
+}
