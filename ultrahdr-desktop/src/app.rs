@@ -641,7 +641,7 @@ impl StudioApp {
             cancel_flag: None,
             batch_done: 0,
             batch_total: 0,
-            status_banner: "将 Lightroom 导出的文件夹或 JPEG 拖入窗口开始工作。".into(),
+            status_banner: "将导出的文件夹或 JPEG / PNG / JXL 拖入窗口开始工作。".into(),
             temp_files: Vec::new(),
         };
 
@@ -714,7 +714,7 @@ impl StudioApp {
             return;
         }
         self.is_scanning = true;
-        self.status_banner = "正在扫描文件夹并配对 HDR + SDR JPEG…".into();
+        self.status_banner = "正在扫描文件夹并配对 HDR + SDR 图片…".into();
         let roots = self.input_roots.clone();
         let out_dir = self.output_dir.clone();
         cx.notify();
@@ -799,7 +799,7 @@ impl StudioApp {
         self.preview_req_id = self.preview_req_id.wrapping_add(1);
         self.preview_loading = false;
         self.preview_error = None;
-        self.status_banner = "将 Lightroom 导出的文件夹或 JPEG 拖入窗口开始工作。".into();
+        self.status_banner = "将导出的文件夹或 JPEG / PNG / JXL 拖入窗口开始工作。".into();
         if let Some(vp) = self.viewport.borrow_mut().as_mut() {
             vp.set_visible(false);
         }
@@ -815,7 +815,7 @@ impl StudioApp {
             files: false,
             directories: true,
             multiple: true,
-            prompt: Some("选择包含 SDR 与 HDR JPEG 的文件夹".into()),
+            prompt: Some("选择包含 SDR JPEG 与 HDR (JPEG / PNG / JXL) 的文件夹".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -833,7 +833,7 @@ impl StudioApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("选择 SDR 与 HDR JPEG 文件".into()),
+            prompt: Some("选择 SDR JPEG 与 HDR (JPEG / PNG / JXL) 文件".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1516,14 +1516,14 @@ impl StudioApp {
                             .child(if self.is_scanning {
                                 "正在扫描图片…"
                             } else {
-                                "将 Lightroom 导出的文件夹或 JPEG 拖到此处"
+                                "将导出的文件夹或 JPEG / PNG / JXL 拖到此处"
                             }),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(COL_MUTED))
-                            .child("自动配对 HDR 与 SDR：优先 XMP OriginalDocumentID，其次文件名；自动跳过已有的 *-merge.jpg / *-motion.jpg。"),
+                            .child("自动配对 SDR JPEG 与 HDR（GainMap JPEG / 16-bit PNG / JXL）：优先 XMP OriginalDocumentID，其次文件名；自动跳过已有的 *-merge.jpg / *-motion.jpg。"),
                     ),
             );
         } else {
@@ -1533,18 +1533,17 @@ impl StudioApp {
                 let gamut = row
                     .pair
                     .sdr
-                    .summary
-                    .gamut
+                    .gamut()
                     .map(|g| g.short_label())
                     .unwrap_or("Unknown");
-                let peak = row
-                    .pair
-                    .hdr
-                    .summary
-                    .gain_map
-                    .as_ref()
-                    .map(|gm| gm.target_peak_nits)
-                    .unwrap_or(0.0);
+                let peak = row.pair.hdr.target_peak_nits();
+                let hdr_fmt_badge = row.pair.hdr.hdr_source_meta().map(|_| {
+                    badge(
+                        row.pair.hdr.hdr_format_label(),
+                        rgb(0xFCD34D),
+                        rgb(0x2B200B),
+                    )
+                });
                 let match_badge = if row.pair.matched_by_doc_id {
                     badge("DocID", rgb(0x93C5FD), rgb(0x172542))
                 } else {
@@ -1643,7 +1642,8 @@ impl StudioApp {
                                                     .truncate()
                                                     .child(sdr_name),
                                             )
-                                            .child(match_badge),
+                                            .child(match_badge)
+                                            .when_some(hdr_fmt_badge, |this, b| this.child(b)),
                                     )
                                     .child(
                                         div()
@@ -1653,8 +1653,8 @@ impl StudioApp {
                                             .truncate()
                                             .child(format!(
                                                 "{}×{} · {} · {:.0} nit",
-                                                row.pair.sdr.summary.width,
-                                                row.pair.sdr.summary.height,
+                                                row.pair.sdr.width(),
+                                                row.pair.sdr.height(),
                                                 gamut,
                                                 peak,
                                             )),
@@ -1958,7 +1958,7 @@ impl StudioApp {
                                 .child(if self.is_scanning {
                                     "正在扫描图片…"
                                 } else {
-                                    "将 Lightroom 导出的文件夹或 JPEG 拖到此处"
+                                    "将导出的文件夹或 JPEG / PNG / JXL 拖到此处"
                                 }),
                         )
                         .child(
@@ -2047,6 +2047,12 @@ impl StudioApp {
                     let row = &self.rows[idx];
                     let sdr_path = row.pair.sdr.path.clone();
                     let hdr_path = row.pair.hdr.path.clone();
+                    let is_jxl_source = !output_exists
+                        && row
+                            .pair
+                            .hdr
+                            .hdr_source_meta()
+                            .is_some_and(|m| m.container == ultrahdr_hdr_io::HdrContainer::Jxl);
                     let out_path = row
                         .output_preview_temp
                         .clone()
@@ -2087,7 +2093,13 @@ impl StudioApp {
                             .object_fit(ObjectFit::Contain)
                             .into_any_element(),
                         PreviewMode::Hdr => {
-                            let p = if output_exists { out_path } else { hdr_path };
+                            let p = if output_exists {
+                                out_path
+                            } else if is_jxl_source {
+                                sdr_path
+                            } else {
+                                hdr_path
+                            };
                             img(p)
                                 .w_full()
                                 .h_full()
@@ -2143,25 +2155,25 @@ impl StudioApp {
             let gamut = row
                 .pair
                 .sdr
-                .summary
-                .gamut
+                .gamut()
                 .map(|g| g.short_label())
                 .unwrap_or("Unknown");
-            let peak = row
+            let subsampling = row
                 .pair
-                .hdr
-                .summary
-                .gain_map
-                .as_ref()
-                .map(|gm| gm.target_peak_nits)
-                .unwrap_or(0.0);
+                .sdr
+                .jpeg_summary()
+                .map(|s| s.subsampling.as_str())
+                .unwrap_or("?");
+            let peak = row.pair.hdr.target_peak_nits();
+            let hdr_fmt = row.pair.hdr.hdr_format_label();
             format!(
-                "{} · {}×{} · {} · {} · 峰值 {:.0} nit",
+                "{} · {}×{} · {} · {} · {} · 峰值 {:.0} nit",
                 file_name(&row.pair.sdr.path),
-                row.pair.sdr.summary.width,
-                row.pair.sdr.summary.height,
+                row.pair.sdr.width(),
+                row.pair.sdr.height(),
                 gamut,
-                row.pair.sdr.summary.subsampling,
+                subsampling,
+                hdr_fmt,
                 peak,
             )
         } else {
@@ -2376,11 +2388,13 @@ impl StudioApp {
             .rows
             .iter()
             .filter(|r| r.selected)
-            .map(|r| estimate_output_bytes(&r.pair.sdr.summary, &cfg).0)
+            .filter_map(|r| r.pair.sdr.jpeg_summary())
+            .map(|s| estimate_output_bytes(s, &cfg).0)
             .sum();
 
-        let estimate_card: AnyElement = if let Some(idx) = selected_idx {
-            let sdr_sum = &self.rows[idx].pair.sdr.summary;
+        let estimate_card: AnyElement = if let Some(idx) = selected_idx
+            && let Some(sdr_sum) = self.rows[idx].pair.sdr.jpeg_summary()
+        {
             let (est_total, est_gm) = estimate_output_bytes(sdr_sum, &cfg);
             let delta_pct = if sdr_sum.primary_size > 0 {
                 (est_gm as f64 / sdr_sum.primary_size as f64) * 100.0
@@ -2649,14 +2663,13 @@ impl StudioApp {
             let sdr_gamut = row
                 .pair
                 .sdr
-                .summary
-                .gamut
+                .gamut()
                 .map(|g| g.short_label())
                 .unwrap_or("Unknown");
             let existing_out_desc = match fs::metadata(&row.pair.output_path) {
                 Ok(meta) => {
                     let sz = meta.len() as usize;
-                    let sdr_sz = row.pair.sdr.summary.file_size;
+                    let sdr_sz = row.pair.sdr.file_size();
                     let pct = if sdr_sz > 0 {
                         ((sz as f64 - sdr_sz as f64) / sdr_sz as f64) * 100.0
                     } else {
@@ -2685,16 +2698,17 @@ impl StudioApp {
                     format!(
                         "{} · {} · {}",
                         file_name(&row.pair.sdr.path),
-                        fmt_bytes(row.pair.sdr.summary.file_size),
+                        fmt_bytes(row.pair.sdr.file_size()),
                         sdr_gamut,
                     ),
                 ))
                 .child(meta_row(
                     "HDR 源图",
                     format!(
-                        "{} · {}",
+                        "{} · {} · {}",
                         file_name(&row.pair.hdr.path),
-                        fmt_bytes(row.pair.hdr.summary.file_size),
+                        fmt_bytes(row.pair.hdr.file_size()),
+                        row.pair.hdr.hdr_detail_label(),
                     ),
                 ))
                 .child(meta_row("输出文件", existing_out_desc));

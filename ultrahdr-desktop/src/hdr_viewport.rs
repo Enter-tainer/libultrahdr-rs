@@ -15,10 +15,11 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use crate::baker::gamut_matrix;
+use crate::baker::{compute_gain_scalar, gamut_matrix, srgb_to_linear_lut};
 use crate::gpu::GpuContext;
 use crate::jpeg::{
-    ColorGamut, GainMapMetadata, detect_icc_color_gamut, parse_jpeg_image, parse_ultra_hdr_jpeg,
+    ColorGamut, GAIN_OFFSET, GainMapMetadata, SDR_WHITE_NITS, detect_icc_color_gamut,
+    parse_jpeg_image, parse_ultra_hdr_jpeg,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,17 @@ fn fallback_display_info() -> DisplayHdrInfo {
     }
 }
 
+/// HDR texture payload prepared for the preview viewport.
+#[derive(Debug)]
+pub enum PreviewHdrBuffer {
+    /// Traditional UltraHDR JPEG primary image (`width * height * 4` sRGB RGBA8),
+    /// reconstructed in the fragment shader using `gain_map` + `metadata`.
+    GainMapBaseRgba8(Vec<u8>),
+    /// Direct linear-light HDR image (`width * height * 4` IEEE-754 half-float `RGBA16F`,
+    /// where `1.0 == SDR_WHITE_NITS` in `hdr_gamut`), uploaded as `Rgba16Float`.
+    DirectLinearRgba16F(Vec<u16>),
+}
+
 /// Decoded, downsized preview frames ready for GPU upload.
 #[derive(Debug)]
 pub struct DecodedPreview {
@@ -55,8 +67,8 @@ pub struct DecodedPreview {
     pub gm_height: u32,
     /// SDR base image, tightly packed RGBA8 (`width * height * 4`).
     pub sdr_base: Vec<u8>,
-    /// UltraHDR primary / base image, tightly packed RGBA8.
-    pub hdr_base: Vec<u8>,
+    /// HDR texture payload (either GainMap base RGBA8 or direct linear RGBA16F).
+    pub hdr_buffer: PreviewHdrBuffer,
     /// Gain map image, tightly packed RGBA8 (`gm_width * gm_height * 4`).
     pub gain_map: Vec<u8>,
     pub sdr_gamut: ColorGamut,
@@ -139,26 +151,290 @@ fn scaled_dim(src: usize, factor: f32) -> usize {
     }
 }
 
-/// Decode the SDR + UltraHDR pair in parallel for preview.
+fn downscale_linear_rgb_box(
+    rgb: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; dst_w * dst_h * 3];
+    out.par_chunks_mut(dst_w * 3)
+        .enumerate()
+        .for_each(|(dy, row_out)| {
+            let y0 = dy * src_h / dst_h;
+            let y1 = (((dy + 1) * src_h).div_ceil(dst_h)).max(y0 + 1).min(src_h);
+            for dx in 0..dst_w {
+                let x0 = dx * src_w / dst_w;
+                let x1 = (((dx + 1) * src_w).div_ceil(dst_w)).max(x0 + 1).min(src_w);
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b = 0.0f32;
+                let mut count = 0u32;
+                for py in y0..y1 {
+                    let row = py * src_w;
+                    for px in x0..x1 {
+                        let idx = (row + px) * 3;
+                        r += rgb[idx];
+                        g += rgb[idx + 1];
+                        b += rgb[idx + 2];
+                        count += 1;
+                    }
+                }
+                let inv = 1.0 / count.max(1) as f32;
+                let d = dx * 3;
+                row_out[d] = r * inv;
+                row_out[d + 1] = g * inv;
+                row_out[d + 2] = b * inv;
+            }
+        });
+    out
+}
+
+fn pack_linear_rgb_to_rgba16f(linear_rgb: &[f32], width: usize, height: usize) -> Vec<u16> {
+    let one_f16 = ultrahdr_hdr_io::f32_to_f16_bits(1.0);
+    let mut out = vec![0u16; width * height * 4];
+    out.par_chunks_mut(width * 4)
+        .enumerate()
+        .for_each(|(y, row_out)| {
+            let src_row = &linear_rgb[y * width * 3..(y + 1) * width * 3];
+            for x in 0..width {
+                let s = x * 3;
+                let d = x * 4;
+                row_out[d] = ultrahdr_hdr_io::f32_to_f16_bits(src_row[s].max(0.0));
+                row_out[d + 1] = ultrahdr_hdr_io::f32_to_f16_bits(src_row[s + 1].max(0.0));
+                row_out[d + 2] = ultrahdr_hdr_io::f32_to_f16_bits(src_row[s + 2].max(0.0));
+                row_out[d + 3] = one_f16;
+            }
+        });
+    out
+}
+
+fn synthesize_preview_gainmap(
+    sdr_rgba8: &[u8],
+    hdr_linear_rgb: &[f32],
+    width: usize,
+    height: usize,
+    sdr_gamut: ColorGamut,
+    hdr_gamut: ColorGamut,
+    measured_peak_nits: f32,
+) -> (Vec<u8>, GainMapMetadata) {
+    let lut = srgb_to_linear_lut();
+    let mat = gamut_matrix(hdr_gamut, sdr_gamut);
+    let is_identity = hdr_gamut == sdr_gamut;
+
+    let mut gain_f32 = vec![0.0f32; width * height * 3];
+    let (raw_min, raw_max) = gain_f32
+        .par_chunks_mut(width * 3)
+        .enumerate()
+        .fold(
+            || ([1e9f32; 3], [-1e9f32; 3]),
+            |(mut mn, mut mx), (y, row)| {
+                let sdr_row = &sdr_rgba8[y * width * 4..(y + 1) * width * 4];
+                let hdr_row = &hdr_linear_rgb[y * width * 3..(y + 1) * width * 3];
+                for x in 0..width {
+                    let s_off = x * 4;
+                    let h_off = x * 3;
+                    let sdr_lin = [
+                        lut[sdr_row[s_off] as usize],
+                        lut[sdr_row[s_off + 1] as usize],
+                        lut[sdr_row[s_off + 2] as usize],
+                    ];
+                    let hr0 = hdr_row[h_off];
+                    let hg0 = hdr_row[h_off + 1];
+                    let hb0 = hdr_row[h_off + 2];
+                    let hdr_lin = if is_identity {
+                        [hr0.max(0.0), hg0.max(0.0), hb0.max(0.0)]
+                    } else {
+                        [
+                            (mat[0] * hr0 + mat[1] * hg0 + mat[2] * hb0).max(0.0),
+                            (mat[3] * hr0 + mat[4] * hg0 + mat[5] * hb0).max(0.0),
+                            (mat[6] * hr0 + mat[7] * hg0 + mat[8] * hb0).max(0.0),
+                        ]
+                    };
+                    for c in 0..3 {
+                        let g = compute_gain_scalar(
+                            sdr_lin[c] * SDR_WHITE_NITS,
+                            hdr_lin[c] * SDR_WHITE_NITS,
+                        );
+                        row[h_off + c] = g;
+                        mn[c] = mn[c].min(g);
+                        mx[c] = mx[c].max(g);
+                    }
+                }
+                (mn, mx)
+            },
+        )
+        .reduce(
+            || ([1e9f32; 3], [-1e9f32; 3]),
+            |(mn1, mx1), (mn2, mx2)| {
+                (
+                    [mn1[0].min(mn2[0]), mn1[1].min(mn2[1]), mn1[2].min(mn2[2])],
+                    [mx1[0].max(mx2[0]), mx1[1].max(mx2[1]), mx1[2].max(mx2[2])],
+                )
+            },
+        );
+
+    let mut min_log2 = raw_min[0]
+        .min(raw_min[1])
+        .min(raw_min[2])
+        .clamp(-14.3, 15.6);
+    let mut max_log2 = raw_max[0]
+        .max(raw_max[1])
+        .max(raw_max[2])
+        .clamp(-14.3, 15.6);
+    if (max_log2 - min_log2).abs() < 1e-6 {
+        max_log2 += 0.1;
+    }
+    if !min_log2.is_finite() || !max_log2.is_finite() {
+        min_log2 = 0.0;
+        max_log2 = 1.0;
+    }
+
+    let inv_range = 255.0 / (max_log2 - min_log2);
+    let mut gm_rgba8 = vec![0u8; width * height * 4];
+    gm_rgba8
+        .par_chunks_mut(width * 4)
+        .enumerate()
+        .for_each(|(y, row_out)| {
+            let src_row = &gain_f32[y * width * 3..(y + 1) * width * 3];
+            for x in 0..width {
+                let s = x * 3;
+                let d = x * 4;
+                row_out[d] = ((src_row[s] - min_log2) * inv_range + 0.5).clamp(0.0, 255.0) as u8;
+                row_out[d + 1] =
+                    ((src_row[s + 1] - min_log2) * inv_range + 0.5).clamp(0.0, 255.0) as u8;
+                row_out[d + 2] =
+                    ((src_row[s + 2] - min_log2) * inv_range + 0.5).clamp(0.0, 255.0) as u8;
+                row_out[d + 3] = 255;
+            }
+        });
+
+    let peak = measured_peak_nits.max(SDR_WHITE_NITS);
+    let metadata = GainMapMetadata {
+        gain_map_min: [min_log2; 3],
+        gain_map_max: [max_log2; 3],
+        gamma: [1.0; 3],
+        offset_sdr: [GAIN_OFFSET; 3],
+        offset_hdr: [GAIN_OFFSET; 3],
+        hdr_capacity_min: 0.0,
+        hdr_capacity_max: (peak / SDR_WHITE_NITS).log2().max(0.0),
+        use_base_color_space: true,
+        backward_direction: false,
+    };
+
+    (gm_rgba8, metadata)
+}
+
+/// Decode the SDR + UltraHDR (or PNG/JXL HDR) pair in parallel for preview.
 ///
 /// Images larger than 3840 px on their long edge are box-downsampled in the
-/// same aspect ratio; all buffers are returned as RGBA8.
+/// same aspect ratio. UltraHDR JPEGs upload as RGBA8 + GainMap; PNG/JXL HDR
+/// sources upload directly as linear-light `Rgba16Float` with a synthesized
+/// GainMap preview buffer.
 pub fn decode_preview_pair(sdr_path: &Path, uhdr_path: &Path) -> Result<DecodedPreview> {
-    let sdr_bytes =
-        fs::read(sdr_path).with_context(|| format!("Failed to read {}", sdr_path.display()))?;
-    let uhdr_bytes =
-        fs::read(uhdr_path).with_context(|| format!("Failed to read {}", uhdr_path.display()))?;
+    let (sdr_bytes, uhdr_bytes) = rayon::join(
+        || fs::read(sdr_path).with_context(|| format!("Failed to read {}", sdr_path.display())),
+        || fs::read(uhdr_path).with_context(|| format!("Failed to read {}", uhdr_path.display())),
+    );
+    let sdr_bytes = sdr_bytes?;
+    let uhdr_bytes = uhdr_bytes?;
 
     let sdr_parsed = parse_jpeg_image(&sdr_bytes, 0)
         .with_context(|| format!("Invalid SDR JPEG: {}", sdr_path.display()))?;
-    let uhdr_parsed = parse_ultra_hdr_jpeg(&uhdr_bytes)
-        .with_context(|| format!("Missing UltraHDR gain map in {}", uhdr_path.display()))?;
-
     let sdr_gamut = sdr_parsed
         .icc_profile
         .as_deref()
         .and_then(detect_icc_color_gamut)
         .unwrap_or(ColorGamut::DisplayP3);
+
+    if let Some(container) = ultrahdr_hdr_io::detect_container(&uhdr_bytes) {
+        let (sdr_res, hdr_res) = rayon::join(
+            || decode_jpeg_rgb(&sdr_bytes),
+            || ultrahdr_hdr_io::decode_hdr_linear(&uhdr_bytes),
+        );
+        let (sdr_rgb, sdr_w, sdr_h) = sdr_res?;
+        let decoded_hdr = hdr_res.with_context(|| {
+            format!(
+                "Failed to decode {} HDR preview: {}",
+                container.short_label(),
+                uhdr_path.display()
+            )
+        })?;
+        let hdr_w = decoded_hdr.width as usize;
+        let hdr_h = decoded_hdr.height as usize;
+        ensure!(
+            sdr_w == hdr_w && sdr_h == hdr_h,
+            "Preview resolution mismatch: SDR is {}x{}, HDR {} is {}x{}",
+            sdr_w,
+            sdr_h,
+            container.short_label(),
+            hdr_w,
+            hdr_h
+        );
+
+        let hdr_gamut = ColorGamut::from(decoded_hdr.gamut);
+        let max_dim = sdr_w.max(sdr_h);
+        let factor = if max_dim > PREVIEW_MAX_DIM {
+            PREVIEW_MAX_DIM as f32 / max_dim as f32
+        } else {
+            1.0
+        };
+        let dst_w = scaled_dim(sdr_w, factor);
+        let dst_h = scaled_dim(sdr_h, factor);
+
+        let (sdr_base, downscaled_hdr_opt) = rayon::join(
+            || to_rgba8_box(&sdr_rgb, sdr_w, sdr_h, dst_w, dst_h),
+            || {
+                if dst_w == hdr_w && dst_h == hdr_h {
+                    None
+                } else {
+                    Some(downscale_linear_rgb_box(
+                        &decoded_hdr.linear_rgb,
+                        hdr_w,
+                        hdr_h,
+                        dst_w,
+                        dst_h,
+                    ))
+                }
+            },
+        );
+        let hdr_linear_slice: &[f32] = downscaled_hdr_opt
+            .as_deref()
+            .unwrap_or(&decoded_hdr.linear_rgb);
+
+        let (hdr_f16, (gain_map, metadata)) = rayon::join(
+            || pack_linear_rgb_to_rgba16f(hdr_linear_slice, dst_w, dst_h),
+            || {
+                synthesize_preview_gainmap(
+                    &sdr_base,
+                    hdr_linear_slice,
+                    dst_w,
+                    dst_h,
+                    sdr_gamut,
+                    hdr_gamut,
+                    decoded_hdr.measured_peak_nits,
+                )
+            },
+        );
+
+        return Ok(DecodedPreview {
+            width: dst_w as u32,
+            height: dst_h as u32,
+            gm_width: dst_w as u32,
+            gm_height: dst_h as u32,
+            sdr_base,
+            hdr_buffer: PreviewHdrBuffer::DirectLinearRgba16F(hdr_f16),
+            gain_map,
+            sdr_gamut,
+            hdr_gamut,
+            metadata,
+        });
+    }
+
+    let uhdr_parsed = parse_ultra_hdr_jpeg(&uhdr_bytes)
+        .with_context(|| format!("Missing UltraHDR gain map in {}", uhdr_path.display()))?;
+
     let hdr_gamut = uhdr_parsed.gamut.unwrap_or(ColorGamut::DisplayP3);
     let metadata = uhdr_parsed.metadata;
 
@@ -210,7 +486,7 @@ pub fn decode_preview_pair(sdr_path: &Path, uhdr_path: &Path) -> Result<DecodedP
         gm_width: gm_dst_w as u32,
         gm_height: gm_dst_h as u32,
         sdr_base,
-        hdr_base,
+        hdr_buffer: PreviewHdrBuffer::GainMapBaseRgba8(hdr_base),
         gain_map,
         sdr_gamut,
         hdr_gamut,
@@ -370,6 +646,7 @@ pub struct HdrViewport {
     metadata: GainMapMetadata,
     sdr_mat: [f32; 9],
     hdr_mat: [f32; 9],
+    use_direct_hdr: bool,
     image_aspect: f32,
     visible: bool,
     bounds: (i32, i32, u32, u32),
@@ -399,6 +676,7 @@ struct PreviewParams {
     mat_hdr0: [f32; 4],
     mat_hdr1: [f32; 4],
     mat_hdr2: [f32; 4],
+    flags: [u32; 4],
 }
 
 #[cfg(windows)]
@@ -540,6 +818,65 @@ fn upload_rgba8_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &padded,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row as u32),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
+}
+
+#[cfg(windows)]
+fn upload_rgba16f_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba16f: &[u16],
+) -> wgpu::Texture {
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let src_row_bytes = width_usize * 8;
+    let padded_row = src_row_bytes.div_ceil(256) * 256;
+    let raw_bytes: &[u8] = bytemuck::cast_slice(rgba16f);
+    let mut padded = vec![0u8; padded_row * height_usize];
+    padded
+        .par_chunks_mut(padded_row)
+        .enumerate()
+        .for_each(|(y, row_out)| {
+            let src = &raw_bytes[y * src_row_bytes..(y + 1) * src_row_bytes];
+            row_out[..src.len()].copy_from_slice(src);
+        });
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
         texture_binding_view_dimension: None,
@@ -761,6 +1098,7 @@ impl HdrViewport {
             },
             sdr_mat: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
             hdr_mat: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            use_direct_hdr: false,
             image_aspect: 1.0,
             visible: false,
             bounds: (0, 0, 0, 0),
@@ -854,14 +1192,30 @@ impl HdrViewport {
             decoded.height,
             &decoded.sdr_base,
         );
-        let hdr_tex = upload_rgba8_texture(
-            device,
-            queue,
-            "preview-hdr-base",
-            decoded.width,
-            decoded.height,
-            &decoded.hdr_base,
-        );
+        let (hdr_tex, use_direct_hdr) = match &decoded.hdr_buffer {
+            PreviewHdrBuffer::GainMapBaseRgba8(rgba8) => (
+                upload_rgba8_texture(
+                    device,
+                    queue,
+                    "preview-hdr-base",
+                    decoded.width,
+                    decoded.height,
+                    rgba8,
+                ),
+                false,
+            ),
+            PreviewHdrBuffer::DirectLinearRgba16F(rgba16f) => (
+                upload_rgba16f_texture(
+                    device,
+                    queue,
+                    "preview-hdr-linear",
+                    decoded.width,
+                    decoded.height,
+                    rgba16f,
+                ),
+                true,
+            ),
+        };
         let gm_tex = upload_rgba8_texture(
             device,
             queue,
@@ -908,6 +1262,7 @@ impl HdrViewport {
         self.metadata = decoded.metadata;
         self.sdr_mat = gamut_matrix(decoded.sdr_gamut, ColorGamut::Srgb);
         self.hdr_mat = gamut_matrix(decoded.hdr_gamut, ColorGamut::Srgb);
+        self.use_direct_hdr = use_direct_hdr;
         self.image_aspect = decoded.width as f32 / decoded.height.max(1) as f32;
     }
 
@@ -972,6 +1327,7 @@ impl HdrViewport {
             mat_hdr0: [self.hdr_mat[0], self.hdr_mat[1], self.hdr_mat[2], 0.0],
             mat_hdr1: [self.hdr_mat[3], self.hdr_mat[4], self.hdr_mat[5], 0.0],
             mat_hdr2: [self.hdr_mat[6], self.hdr_mat[7], self.hdr_mat[8], 0.0],
+            flags: [u32::from(self.use_direct_hdr), 0, 0, 0],
         };
         self.gpu
             .queue
@@ -1108,5 +1464,77 @@ impl HdrViewport {
 
     pub fn is_hdr_surface(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_preview_pair_supports_16bit_pq_png() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ultrahdr-desktop-preview-png-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let w = 16u32;
+        let h = 16u32;
+        let sdr_pixels = vec![128u8; (w * h * 3) as usize];
+        let mut sdr_jpeg = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut sdr_jpeg, 90);
+        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+        enc.encode(
+            &sdr_pixels,
+            w as u16,
+            h as u16,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .expect("encode SDR JPEG");
+
+        let mut linear = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            let v = if y < h / 2 { 6.0f32 } else { 0.5f32 };
+            for _ in 0..w {
+                linear.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let hdr_png = ultrahdr_hdr_io::encode_hdr_png_pq(
+            w,
+            h,
+            ultrahdr_hdr_io::HdrGamut::Bt2020,
+            &linear,
+            None,
+        )
+        .expect("encode PQ PNG");
+
+        let sdr_path = temp_dir.join("p.jpg");
+        let hdr_path = temp_dir.join("p-hdr.png");
+        fs::write(&sdr_path, &sdr_jpeg).unwrap();
+        fs::write(&hdr_path, &hdr_png).unwrap();
+
+        let preview = decode_preview_pair(&sdr_path, &hdr_path).expect("decode PQ PNG preview");
+        assert_eq!(preview.width, w);
+        assert_eq!(preview.height, h);
+        assert_eq!(preview.gm_width, w);
+        assert_eq!(preview.gm_height, h);
+        assert_eq!(preview.hdr_gamut, ColorGamut::Bt2020);
+        assert_eq!(preview.sdr_base.len(), (w * h * 4) as usize);
+        assert_eq!(preview.gain_map.len(), (w * h * 4) as usize);
+        match preview.hdr_buffer {
+            PreviewHdrBuffer::DirectLinearRgba16F(buf) => {
+                assert_eq!(buf.len(), (w * h * 4) as usize);
+                // Top pixel is ~6.0 (> 1.0 half-float 0x3C00)
+                assert!(buf[0] > 0x3C00);
+            }
+            PreviewHdrBuffer::GainMapBaseRgba8(_) => {
+                panic!("expected DirectLinearRgba16F for PQ PNG preview");
+            }
+        }
+        assert!(preview.metadata.gain_map_max[0] > 3.0);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

@@ -47,6 +47,16 @@ impl ColorGamut {
     }
 }
 
+impl From<ultrahdr_hdr_io::HdrGamut> for ColorGamut {
+    fn from(g: ultrahdr_hdr_io::HdrGamut) -> Self {
+        match g {
+            ultrahdr_hdr_io::HdrGamut::Bt709 => ColorGamut::Srgb,
+            ultrahdr_hdr_io::HdrGamut::DisplayP3 => ColorGamut::DisplayP3,
+            ultrahdr_hdr_io::HdrGamut::Bt2020 => ColorGamut::Bt2020,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GainMapMetadata {
     /// Log2 min boost per channel [R, G, B]

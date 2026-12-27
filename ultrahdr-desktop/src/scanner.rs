@@ -1,19 +1,130 @@
-//! Parallel folder/file scanner that auto-pairs HDR + SDR JPEGs while
-//! ignoring existing `-merge` / `-motion` outputs and flagging already-exported pairs.
+//! Parallel folder/file scanner that auto-pairs HDR (UltraHDR GainMap JPEG,
+//! 16-bit PNG PQ/HLG/Linear, or JPEG XL) + SDR JPEGs while ignoring existing
+//! `-merge` / `-motion` outputs and flagging already-exported pairs.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
+use ultrahdr_hdr_io::{
+    HdrContainer, HdrTransfer, detect_container, inspect_hdr_bytes, is_hdr_image_extension,
+};
 
-use crate::jpeg::{JpegSummary, extract_original_document_id, inspect_jpeg_bytes};
+use crate::jpeg::{ColorGamut, JpegSummary, extract_original_document_id, inspect_jpeg_bytes};
+
+#[derive(Debug, Clone)]
+pub struct HdrSourceMeta {
+    pub container: HdrContainer,
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub gamut: ColorGamut,
+    pub transfer: HdrTransfer,
+    pub nominal_peak_nits: f32,
+    pub file_size: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScannedMedia {
+    Jpeg(JpegSummary),
+    HdrImage(HdrSourceMeta),
+}
 
 #[derive(Debug, Clone)]
 pub struct ScannedImage {
     pub path: PathBuf,
-    pub summary: JpegSummary,
+    pub media: ScannedMedia,
     pub original_doc_id: Option<String>,
+}
+
+impl ScannedImage {
+    pub fn width(&self) -> u32 {
+        match &self.media {
+            ScannedMedia::Jpeg(s) => s.width,
+            ScannedMedia::HdrImage(m) => m.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match &self.media {
+            ScannedMedia::Jpeg(s) => s.height,
+            ScannedMedia::HdrImage(m) => m.height,
+        }
+    }
+
+    pub fn file_size(&self) -> usize {
+        match &self.media {
+            ScannedMedia::Jpeg(s) => s.file_size,
+            ScannedMedia::HdrImage(m) => m.file_size,
+        }
+    }
+
+    pub fn gamut(&self) -> Option<ColorGamut> {
+        match &self.media {
+            ScannedMedia::Jpeg(s) => s.gamut,
+            ScannedMedia::HdrImage(m) => Some(m.gamut),
+        }
+    }
+
+    pub fn jpeg_summary(&self) -> Option<&JpegSummary> {
+        match &self.media {
+            ScannedMedia::Jpeg(s) => Some(s),
+            ScannedMedia::HdrImage(_) => None,
+        }
+    }
+
+    pub fn hdr_source_meta(&self) -> Option<&HdrSourceMeta> {
+        match &self.media {
+            ScannedMedia::HdrImage(m) => Some(m),
+            ScannedMedia::Jpeg(_) => None,
+        }
+    }
+
+    pub fn is_sdr_candidate(&self) -> bool {
+        matches!(&self.media, ScannedMedia::Jpeg(s) if s.gain_map.is_none())
+    }
+
+    pub fn is_hdr_candidate(&self) -> bool {
+        matches!(&self.media, ScannedMedia::Jpeg(s) if s.gain_map.is_some())
+            || matches!(&self.media, ScannedMedia::HdrImage(_))
+    }
+
+    pub fn target_peak_nits(&self) -> f32 {
+        match &self.media {
+            ScannedMedia::Jpeg(s) => s
+                .gain_map
+                .as_ref()
+                .map(|gm| gm.target_peak_nits)
+                .unwrap_or(0.0),
+            ScannedMedia::HdrImage(m) => m.nominal_peak_nits,
+        }
+    }
+
+    pub fn hdr_format_label(&self) -> String {
+        match &self.media {
+            ScannedMedia::Jpeg(_) => "GainMap".to_string(),
+            ScannedMedia::HdrImage(m) => {
+                format!("{} {}", m.container.short_label(), m.transfer.short_label())
+            }
+        }
+    }
+
+    pub fn hdr_detail_label(&self) -> String {
+        match &self.media {
+            ScannedMedia::Jpeg(s) => {
+                let gamut = s.gamut.map(|g| g.short_label()).unwrap_or("Unknown");
+                format!("GainMap JPEG · {gamut}")
+            }
+            ScannedMedia::HdrImage(m) => format!(
+                "{} {} · {}-bit · {}",
+                m.container.short_label(),
+                m.transfer.short_label(),
+                m.bit_depth,
+                m.gamut.short_label()
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,10 +154,14 @@ pub fn is_exported_output_name(path: &Path) -> bool {
     lower.ends_with("-merge") || lower.ends_with("-motion")
 }
 
-fn is_jpeg_ext(path: &Path) -> bool {
+fn is_supported_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        .map(|e| {
+            e.eq_ignore_ascii_case("jpg")
+                || e.eq_ignore_ascii_case("jpeg")
+                || is_hdr_image_extension(e)
+        })
         .unwrap_or(false)
 }
 
@@ -68,7 +183,9 @@ fn normalize_stem_fallback(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    for suffix in ["-hdr-2", "-hdr", "-sdr", "-2"] {
+    for suffix in [
+        "-hdr-2", "_hdr", "-hdr", "-pq", "_pq", "-hlg", "_hlg", "-sdr", "_sdr", "-2",
+    ] {
         if let Some(stripped) = stem.strip_suffix(suffix)
             && !stripped.is_empty()
         {
@@ -78,7 +195,7 @@ fn normalize_stem_fallback(path: &Path) -> String {
     stem
 }
 
-/// Expand input files and directories (1-level non-recursive) into deduplicated JPEG paths,
+/// Expand input files and directories (1-level non-recursive) into deduplicated candidate paths,
 /// separating out already-exported `-merge` / `-motion` files.
 fn expand_candidates(inputs: &[PathBuf]) -> (Vec<PathBuf>, usize) {
     let mut seen = HashSet::new();
@@ -86,7 +203,7 @@ fn expand_candidates(inputs: &[PathBuf]) -> (Vec<PathBuf>, usize) {
     let mut ignored_outputs = 0usize;
 
     let mut push_file = |p: PathBuf| {
-        if !p.is_file() || !is_jpeg_ext(&p) {
+        if !p.is_file() || !is_supported_ext(&p) {
             return;
         }
         let key = p
@@ -126,6 +243,7 @@ pub fn scan_inputs(inputs: &[PathBuf], output_dir: Option<&Path>) -> ScanReport 
 
     enum ProbeResult {
         Valid(ScannedImage),
+        Unpaired(PathBuf),
         Invalid(PathBuf),
     }
 
@@ -135,23 +253,49 @@ pub fn scan_inputs(inputs: &[PathBuf], output_dir: Option<&Path>) -> ScanReport 
             let Ok(bytes) = fs::read(&path) else {
                 return ProbeResult::Invalid(path);
             };
+            if detect_container(&bytes).is_some() {
+                let Ok(hdr) = inspect_hdr_bytes(&bytes) else {
+                    return ProbeResult::Invalid(path);
+                };
+                if !hdr.is_hdr {
+                    // Non-HDR PNG/JXL cannot serve as an SDR base (SDR base must be JPEG).
+                    return ProbeResult::Unpaired(path);
+                }
+                return ProbeResult::Valid(ScannedImage {
+                    path,
+                    media: ScannedMedia::HdrImage(HdrSourceMeta {
+                        container: hdr.container,
+                        width: hdr.width,
+                        height: hdr.height,
+                        bit_depth: hdr.bit_depth,
+                        gamut: ColorGamut::from(hdr.gamut),
+                        transfer: hdr.transfer,
+                        nominal_peak_nits: hdr.nominal_peak_nits,
+                        file_size: hdr.file_size,
+                    }),
+                    original_doc_id: hdr.original_doc_id,
+                });
+            }
+
             let Some(summary) = inspect_jpeg_bytes(&bytes) else {
                 return ProbeResult::Invalid(path);
             };
             let original_doc_id = extract_original_document_id(&path).ok().flatten();
             ProbeResult::Valid(ScannedImage {
                 path,
-                summary,
+                media: ScannedMedia::Jpeg(summary),
                 original_doc_id,
             })
         })
         .collect();
 
     let mut valid = Vec::new();
+    let mut extra_unpaired = Vec::new();
     let mut invalid_files = Vec::new();
     for item in probed {
         match item {
             ProbeResult::Valid(img) => valid.push(img),
+            ProbeResult::Unpaired(p) => extra_unpaired.push(p),
             ProbeResult::Invalid(p) => invalid_files.push(p),
         }
     }
@@ -171,19 +315,17 @@ pub fn scan_inputs(inputs: &[PathBuf], output_dir: Option<&Path>) -> ScanReport 
         let sdrs: Vec<usize> = indices
             .iter()
             .copied()
-            .filter(|&i| valid[i].summary.gain_map.is_none())
+            .filter(|&i| valid[i].is_sdr_candidate())
             .collect();
         let hdrs: Vec<usize> = indices
             .iter()
             .copied()
-            .filter(|&i| valid[i].summary.gain_map.is_some())
+            .filter(|&i| valid[i].is_hdr_candidate())
             .collect();
         if sdrs.len() == 1 && hdrs.len() == 1 {
             let si = sdrs[0];
             let hi = hdrs[0];
-            if valid[si].summary.width == valid[hi].summary.width
-                && valid[si].summary.height == valid[hi].summary.height
-            {
+            if valid[si].width() == valid[hi].width() && valid[si].height() == valid[hi].height() {
                 used[si] = true;
                 used[hi] = true;
                 let output_path = compute_output_path(&valid[si].path, output_dir);
@@ -214,19 +356,17 @@ pub fn scan_inputs(inputs: &[PathBuf], output_dir: Option<&Path>) -> ScanReport 
         let sdrs: Vec<usize> = indices
             .iter()
             .copied()
-            .filter(|&i| !used[i] && valid[i].summary.gain_map.is_none())
+            .filter(|&i| !used[i] && valid[i].is_sdr_candidate())
             .collect();
         let hdrs: Vec<usize> = indices
             .iter()
             .copied()
-            .filter(|&i| !used[i] && valid[i].summary.gain_map.is_some())
+            .filter(|&i| !used[i] && valid[i].is_hdr_candidate())
             .collect();
         if sdrs.len() == 1 && hdrs.len() == 1 {
             let si = sdrs[0];
             let hi = hdrs[0];
-            if valid[si].summary.width == valid[hi].summary.width
-                && valid[si].summary.height == valid[hi].summary.height
-            {
+            if valid[si].width() == valid[hi].width() && valid[si].height() == valid[hi].height() {
                 used[si] = true;
                 used[hi] = true;
                 let output_path = compute_output_path(&valid[si].path, output_dir);
@@ -244,11 +384,13 @@ pub fn scan_inputs(inputs: &[PathBuf], output_dir: Option<&Path>) -> ScanReport 
 
     pairs.sort_by(|a, b| a.sdr.path.cmp(&b.sdr.path));
     let skipped_existing_count = pairs.iter().filter(|p| p.already_exported).count();
-    let unpaired_files = valid
+    let mut unpaired_files: Vec<PathBuf> = valid
         .into_iter()
         .enumerate()
         .filter_map(|(i, img)| (!used[i]).then_some(img.path))
         .collect();
+    unpaired_files.extend(extra_unpaired);
+    unpaired_files.sort();
 
     ScanReport {
         pairs,
@@ -288,6 +430,22 @@ mod tests {
             normalize_stem_fallback(Path::new("a/DSC0001-sdr.jpg")),
             "dsc0001"
         );
+        assert_eq!(
+            normalize_stem_fallback(Path::new("a/photo-hdr.png")),
+            "photo"
+        );
+        assert_eq!(
+            normalize_stem_fallback(Path::new("a/photo_pq.jxl")),
+            "photo"
+        );
+        assert_eq!(
+            normalize_stem_fallback(Path::new("a/photo-hlg.png")),
+            "photo"
+        );
+        assert_eq!(
+            normalize_stem_fallback(Path::new("a/photo_sdr.jpg")),
+            "photo"
+        );
     }
 
     fn make_synthetic_sdr_jpeg(width: u16, height: u16) -> Vec<u8> {
@@ -297,6 +455,24 @@ mod tests {
         enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
         enc.encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
             .expect("encode synthetic SDR JPEG");
+        out
+    }
+
+    fn make_synthetic_sdr_jpeg_with_doc_id(width: u16, height: u16, doc_id: &str) -> Vec<u8> {
+        let raw = make_synthetic_sdr_jpeg(width, height);
+        let xmp = format!(
+            "http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+             <rdf:Description xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\" \
+             xmpMM:OriginalDocumentID=\"{doc_id}\"/></rdf:RDF></x:xmpmeta>"
+        );
+        let seg_len = (xmp.len() + 2) as u16;
+        let mut out = Vec::with_capacity(raw.len() + xmp.len() + 4);
+        out.extend_from_slice(&raw[..2]); // SOI
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(xmp.as_bytes());
+        out.extend_from_slice(&raw[2..]);
         out
     }
 
@@ -347,6 +523,66 @@ mod tests {
         assert_eq!(report_fresh.pairs.len(), 1);
         assert_eq!(report_fresh.skipped_existing_count, 0);
         assert!(!report_fresh.pairs[0].already_exported);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn scanner_pairs_sdr_jpeg_with_16bit_pq_png_by_doc_id_and_stem() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ultrahdr-desktop-png-scan-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let linear = vec![2.0f32; 16 * 16 * 3];
+
+        // Pair 1: mismatched stems paired strictly by XMP OriginalDocumentID
+        let sdr_doc = make_synthetic_sdr_jpeg_with_doc_id(16, 16, "DOC-PNG-PAIR-001");
+        let hdr_png_doc = ultrahdr_hdr_io::encode_hdr_png_pq(
+            16,
+            16,
+            ultrahdr_hdr_io::HdrGamut::Bt2020,
+            &linear,
+            Some("DOC-PNG-PAIR-001"),
+        )
+        .expect("encode PQ PNG with doc id");
+        fs::write(temp_dir.join("A_sdr_export.jpg"), &sdr_doc).unwrap();
+        fs::write(temp_dir.join("Z_different_name.png"), &hdr_png_doc).unwrap();
+
+        // Pair 2: no XMP, paired by normalized stem fallback
+        let sdr_stem = make_synthetic_sdr_jpeg(16, 16);
+        let hdr_png_stem = ultrahdr_hdr_io::encode_hdr_png_pq(
+            16,
+            16,
+            ultrahdr_hdr_io::HdrGamut::DisplayP3,
+            &linear,
+            None,
+        )
+        .expect("encode PQ PNG without doc id");
+        fs::write(temp_dir.join("B_sunset.jpg"), &sdr_stem).unwrap();
+        fs::write(temp_dir.join("B_sunset-hdr.png"), &hdr_png_stem).unwrap();
+
+        let report = scan_inputs(std::slice::from_ref(&temp_dir), None);
+        assert_eq!(report.pairs.len(), 2);
+        assert!(report.unpaired_files.is_empty());
+        assert!(report.invalid_files.is_empty());
+
+        let doc_pair = &report.pairs[0];
+        assert!(doc_pair.matched_by_doc_id);
+        let doc_meta = doc_pair.hdr.hdr_source_meta().expect("HDR PNG meta");
+        assert_eq!(doc_meta.container, HdrContainer::Png);
+        assert_eq!(doc_meta.transfer, HdrTransfer::Pq);
+        assert_eq!(doc_meta.gamut, ColorGamut::Bt2020);
+        assert_eq!(doc_meta.bit_depth, 16);
+
+        let stem_pair = &report.pairs[1];
+        assert!(!stem_pair.matched_by_doc_id);
+        let stem_meta = stem_pair.hdr.hdr_source_meta().expect("HDR PNG meta");
+        assert_eq!(stem_meta.container, HdrContainer::Png);
+        assert_eq!(stem_meta.transfer, HdrTransfer::Pq);
+        assert_eq!(stem_meta.gamut, ColorGamut::DisplayP3);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

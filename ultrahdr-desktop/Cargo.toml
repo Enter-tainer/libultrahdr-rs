@@ -22,6 +22,7 @@ memchr = "2.8.4"
 pollster = "0.4"
 raw-window-handle = "0.6"
 rayon = "1.12.0"
+ultrahdr-hdr-io = { path = "../ultrahdr-hdr-io", features = ["rayon"] }
 wgpu = "31"
 zune-jpeg = "0.5.19"
 

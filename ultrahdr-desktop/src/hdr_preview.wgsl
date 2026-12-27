@@ -12,6 +12,7 @@ struct PreviewParams {
     mat_hdr0: vec4<f32>,
     mat_hdr1: vec4<f32>,
     mat_hdr2: vec4<f32>,
+    flags: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> params: PreviewParams;
@@ -120,11 +121,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             params.mat_sdr2,
             srgb_to_linear_rgb(sdr_sample),
         );
+        let hdr_linear = select(
+            reconstruct_hdr(hdr_base, gm_sample),
+            max(hdr_base, vec3<f32>(0.0)),
+            params.flags.x != 0u,
+        );
         let hdr_rgb = transform_rgb(
             params.mat_hdr0,
             params.mat_hdr1,
             params.mat_hdr2,
-            reconstruct_hdr(hdr_base, gm_sample),
+            hdr_linear,
         );
         let gm_rgb = srgb_to_linear_rgb(clamp(gm_sample, vec3<f32>(0.0), vec3<f32>(1.0)));
 
