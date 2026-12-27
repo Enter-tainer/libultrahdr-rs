@@ -28,7 +28,7 @@ impl Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
-    /// Bake an UltraHDR JPEG from an HDR gain map JPEG and an SDR base JPEG.
+    /// Bake an UltraHDR JPEG from an HDR source (UltraHDR JPEG, 16-bit PNG, or JXL) and an SDR base JPEG.
     Bake(BakeArgs),
     /// Merge a JPEG + MP4 into a Motion Photo with Motion Photo metadata.
     Motion(MotionArgs),
@@ -36,11 +36,11 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone)]
 pub struct BakeArgs {
-    /// Two JPEGs; autodetect which is HDR (ISO 21496 gain map) vs SDR
+    /// 1-2 inputs (HDR JPEG / 16-bit PNG / JXL + SDR JPEG); auto-detect HDR vs SDR
     #[arg(value_name = "FILE", value_hint = ValueHint::FilePath, num_args = 0..=2)]
     pub inputs: Vec<PathBuf>,
 
-    /// UltraHDR JPEG containing the HDR intent and gain map
+    /// HDR source (UltraHDR gain map JPEG, 16-bit PQ/HLG/Linear PNG, or PQ/HLG/Linear JXL)
     #[arg(long, value_hint = ValueHint::FilePath, value_name = "FILE")]
     pub hdr: Option<PathBuf>,
 

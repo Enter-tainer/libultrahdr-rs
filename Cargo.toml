@@ -1,6 +1,6 @@
 [workspace]
-members = ["ultrahdr-sys", "ultrahdr", "ultrahdr-bake"]
-exclude = ["ultrahdr-desktop"]
+members = ["ultrahdr-sys", "ultrahdr", "ultrahdr-hdr-io", "ultrahdr-bake"]
+exclude = ["ultrahdr-desktop", "ultrahdr-browser/hdr-wasm"]
 resolver = "2"
 
 [workspace.package]
@@ -25,3 +25,4 @@ memchr = "2"
 quick-xml = "0.38.4"
 ultrahdr-sys = { version = "0.1.5", path = "ultrahdr-sys" }
 ultrahdr = { version = "0.1.5", path = "ultrahdr" }
+ultrahdr-hdr-io = { version = "0.1.5", path = "ultrahdr-hdr-io" }

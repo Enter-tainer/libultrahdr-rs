@@ -1,0 +1,17 @@
+[package]
+name = "ultrahdr-hdr-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust HDR image probing and linear decoding (16-bit PNG PQ/HLG and JPEG XL) for UltraHDR workflows"
+
+[features]
+default = []
+rayon = ["jxl-oxide/rayon"]
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+jxl-oxide = { version = "0.12.6", default-features = false }
+png = "0.18.1"

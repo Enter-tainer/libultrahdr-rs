@@ -28,6 +28,7 @@ jpeg-max-dimension = ["ultrahdr/jpeg-max-dimension"]
 
 [dependencies]
 ultrahdr = { workspace = true }
+ultrahdr-hdr-io = { workspace = true }
 anyhow.workspace = true
 clap.workspace = true
 memchr.workspace = true

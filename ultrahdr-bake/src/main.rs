@@ -22,7 +22,7 @@ fn run(cmd: cli::Command) -> Result<()> {
         cli::Command::Bake(args) => {
             ensure!(
                 args.inputs.is_empty() || (args.hdr.is_none() && args.sdr.is_none()),
-                "Provide either two positional JPEGs for auto-detection or --hdr/--sdr, not both"
+                "Provide either positional inputs for auto-detection or --hdr/--sdr, not both"
             );
 
             let inputs = detect::resolve_inputs(&args)?;
