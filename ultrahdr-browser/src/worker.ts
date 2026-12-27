@@ -10,6 +10,7 @@ import {
   bakeUltraHdrNative,
   buildMotionPhotoNative,
   clearBakeCacheNative,
+  detectExternalHdrContainer,
   NativeBakeUnsupportedError,
   prepareBakeNative,
 } from "./native";
@@ -97,7 +98,6 @@ function loadWasmModule(): Promise<WebAssembly.Module> {
   return wasmModulePromise;
 }
 
-const SAFE_BAKE_NAMES = ["input1.jpg", "input2.jpg"];
 const SAFE_MOTION_NAMES = ["motion1.bin", "motion2.bin"];
 
 function resolveBakeFiles(
@@ -119,14 +119,23 @@ function resolveBakeFiles(
   throw new Error("Need exactly two JPEG inputs");
 }
 
+function safeBakeFileName(idx: number, bytes: Uint8Array): string {
+  const ext = detectExternalHdrContainer(bytes) ?? "jpg";
+  return `input${idx + 1}.${ext}`;
+}
+
 async function runBakeWasi(
   files: Array<{ name: string; bytes: Uint8Array }>,
   opts: Extract<WorkerRequest, { type: "bake" }>["opts"],
 ) {
   emit({ type: "status", payload: "Preparing WASI FS…" });
   resetFs();
+  const safeNames = [
+    safeBakeFileName(0, files[0].bytes),
+    safeBakeFileName(1, files[1].bytes),
+  ];
   for (let i = 0; i < 2; i++) {
-    writeFile(SAFE_BAKE_NAMES[i], files[i].bytes);
+    writeFile(safeNames[i], files[i].bytes);
   }
 
   const args = [
@@ -143,7 +152,7 @@ async function runBakeWasi(
     args.push("--target-peak", opts.targetPeak.toString());
   }
   // Always rely on CLI auto-detection: provide two positional inputs.
-  args.push(SAFE_BAKE_NAMES[0], SAFE_BAKE_NAMES[1]);
+  args.push(safeNames[0], safeNames[1]);
 
   await runCli(args, opts.outName);
 }

@@ -28,7 +28,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { useI18n } from "../lib/i18n";
-import { gamutLabel } from "../native";
+import { externalHdrBadge, gamutLabel } from "../native";
 import {
   collectExistingFileNames,
   ensureReadWritePermission,
@@ -1165,9 +1165,17 @@ export function BatchFolderTab({ engine }: BatchFolderTabProps) {
                   >
                     {rows.map((row, idx) => {
                       const info = row.pair.sdr.info;
+                      const hdrInfo = row.pair.hdr.info;
                       const gamutStr = info.gamut
                         ? gamutLabel(info.gamut)
                         : "Unknown";
+                      const hdrFormatBadge =
+                        hdrInfo.hdrContainer && hdrInfo.hdrTransfer
+                          ? externalHdrBadge(
+                              hdrInfo.hdrContainer,
+                              hdrInfo.hdrTransfer,
+                            )
+                          : null;
                       return (
                         <div
                           key={row.pair.id}
@@ -1186,6 +1194,11 @@ export function BatchFolderTab({ engine }: BatchFolderTabProps) {
                                 <span className="truncate text-sm font-medium text-slate-100">
                                   {row.pair.sdr.name}
                                 </span>
+                                {hdrFormatBadge && (
+                                  <span className="shrink-0 rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                                    {hdrFormatBadge}
+                                  </span>
+                                )}
                                 <span
                                   className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
                                     row.pair.matchedByDocId

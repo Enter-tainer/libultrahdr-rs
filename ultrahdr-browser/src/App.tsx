@@ -34,11 +34,19 @@ import {
   type Lang,
   type TranslationKey,
 } from "./lib/i18n";
-import { gamutLabel, inspectJpegSummary, type JpegSummary } from "./native";
+import {
+  detectExternalHdrContainer,
+  externalHdrBadge,
+  gamutLabel,
+  inspectJpegSummary,
+  probeExternalHdr,
+  type JpegSummary,
+  type ProbedExternalHdr,
+} from "./native";
 import type { EngineKind, WorkerStatus } from "./types/worker";
 
 type Mode = "bake" | "batch" | "motion";
-type MediaKind = "jpeg" | "video" | "unknown";
+type MediaKind = "jpeg" | "png" | "jxl" | "video" | "unknown";
 
 type StatusEntry = {
   key?: TranslationKey;
@@ -52,6 +60,7 @@ type InspectedFile = {
   kind: MediaKind;
   previewUrl: string;
   summary: JpegSummary | null;
+  externalHdr: ProbedExternalHdr | null;
 };
 
 type OutputResult = {
@@ -110,6 +119,12 @@ function detectMediaKind(file: File): MediaKind {
   if (file.type === "image/jpeg" || ext === "jpg" || ext === "jpeg") {
     return "jpeg";
   }
+  if (file.type === "image/png" || ext === "png") {
+    return "png";
+  }
+  if (file.type === "image/jxl" || ext === "jxl") {
+    return "jxl";
+  }
   if (
     file.type.startsWith("video/") ||
     ext === "mp4" ||
@@ -122,8 +137,28 @@ function detectMediaKind(file: File): MediaKind {
   return "unknown";
 }
 
+function isInspectedHdr(item: InspectedFile): boolean {
+  return Boolean(item.summary?.hasGainMap || item.externalHdr?.isHdr);
+}
+
+function isInspectedSdrJpeg(item: InspectedFile): boolean {
+  return Boolean(item.summary && !item.summary.hasGainMap);
+}
+
+function inspectedDimensions(
+  item: InspectedFile,
+): { width: number; height: number } | null {
+  if (item.summary) {
+    return { width: item.summary.width, height: item.summary.height };
+  }
+  if (item.externalHdr) {
+    return { width: item.externalHdr.width, height: item.externalHdr.height };
+  }
+  return null;
+}
+
 function defaultBakeOutName(items: InspectedFile[]) {
-  const sdrItem = items.find((i) => i.summary && !i.summary.hasGainMap);
+  const sdrItem = items.find((i) => isInspectedSdrJpeg(i));
   if (sdrItem) return appendSuffix(sdrItem.file.name, "-merge", "jpg");
   if (items[0]?.file.name) {
     return appendSuffix(items[0].file.name, "-merge", "jpg");
@@ -175,15 +210,23 @@ function estimateOutputBytes(
 }
 
 async function inspectInputFile(file: File): Promise<InspectedFile> {
-  const kind = detectMediaKind(file);
+  let kind = detectMediaKind(file);
   const previewUrl = URL.createObjectURL(file);
   let summary: JpegSummary | null = null;
-  if (kind === "jpeg") {
+  let externalHdr: ProbedExternalHdr | null = null;
+  if (kind === "jpeg" || kind === "png" || kind === "jxl") {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      summary = inspectJpegSummary(bytes);
+      const extContainer = detectExternalHdrContainer(bytes);
+      if (extContainer) {
+        kind = extContainer;
+        externalHdr = await probeExternalHdr(bytes);
+      } else if (kind === "jpeg") {
+        summary = inspectJpegSummary(bytes);
+      }
     } catch {
       summary = null;
+      externalHdr = null;
     }
   }
   return {
@@ -192,6 +235,7 @@ async function inspectInputFile(file: File): Promise<InspectedFile> {
     kind,
     previewUrl,
     summary,
+    externalHdr,
   };
 }
 
@@ -244,6 +288,9 @@ export default function App() {
   const [motionLogs, setMotionLogs] = React.useState<string[]>([]);
   const [showBakeLogs, setShowBakeLogs] = React.useState(false);
   const [showMotionLogs, setShowMotionLogs] = React.useState(false);
+  const [brokenPreviewIds, setBrokenPreviewIds] = React.useState<Set<string>>(
+    () => new Set(),
+  );
 
   const bakeFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const motionFileInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -273,29 +320,34 @@ export default function App() {
 
   // Derive HDR / SDR inspection & pre-flight validation for Bake tab
   const bakeAnalysis = React.useMemo(() => {
-    const hdrItem = bakeItems.find((i) => i.summary?.hasGainMap) ?? null;
-    const sdrItem =
-      bakeItems.find((i) => i.summary && !i.summary.hasGainMap) ?? null;
-    const hdrCount = bakeItems.filter((i) => i.summary?.hasGainMap).length;
+    const hdrItem = bakeItems.find((i) => isInspectedHdr(i)) ?? null;
+    const sdrItem = bakeItems.find((i) => isInspectedSdrJpeg(i)) ?? null;
+    const hdrCount = bakeItems.filter((i) => isInspectedHdr(i)).length;
     let warning: string | null = null;
     if (bakeItems.length === 2) {
+      const hdrDims = hdrItem ? inspectedDimensions(hdrItem) : null;
+      const sdrDims = sdrItem ? inspectedDimensions(sdrItem) : null;
       if (hdrCount === 2) {
         warning = t("warnBothHdr");
       } else if (hdrCount === 0) {
         warning = t("warnNeitherHdr");
+      } else if (!sdrItem) {
+        warning = t("warnNeedSdrJpeg");
       } else if (
-        hdrItem?.summary &&
-        sdrItem?.summary &&
-        (hdrItem.summary.width !== sdrItem.summary.width ||
-          hdrItem.summary.height !== sdrItem.summary.height)
+        hdrDims &&
+        sdrDims &&
+        (hdrDims.width !== sdrDims.width || hdrDims.height !== sdrDims.height)
       ) {
         warning = t("warnResMismatch", {
-          a: `${hdrItem.summary.width}×${hdrItem.summary.height}`,
-          b: `${sdrItem.summary.width}×${sdrItem.summary.height}`,
+          a: `${hdrDims.width}×${hdrDims.height}`,
+          b: `${sdrDims.width}×${sdrDims.height}`,
         });
       }
     }
-    const sourcePeakNits = hdrItem?.summary?.gainMap?.targetPeakNits ?? null;
+    const sourcePeakNits =
+      hdrItem?.summary?.gainMap?.targetPeakNits ??
+      hdrItem?.externalHdr?.nominalPeakNits ??
+      null;
     const gmW = sdrItem?.summary
       ? Math.max(1, Math.floor(sdrItem.summary.width / bakeInputs.scale))
       : null;
@@ -825,7 +877,7 @@ export default function App() {
                   <input
                     ref={bakeFileInputRef}
                     type="file"
-                    accept="image/jpeg,.jpg,.jpeg"
+                    accept="image/jpeg,.jpg,.jpeg,image/png,.png,image/jxl,.jxl"
                     multiple
                     className="hidden"
                     onChange={(e) => {
@@ -850,27 +902,51 @@ export default function App() {
                     </div>
                     <div className="space-y-2">
                       {bakeItems.map((item) => {
-                        const isHdr = Boolean(item.summary?.hasGainMap);
+                        const isHdr = isInspectedHdr(item);
+                        const ext = item.externalHdr;
+                        const roleBadge = ext
+                          ? externalHdrBadge(ext.container, ext.transfer)
+                          : isHdr
+                            ? t("roleHdr")
+                            : t("roleSdr");
+                        const badgeClass = ext
+                          ? ext.isHdr
+                            ? "bg-violet-500/20 text-violet-200"
+                            : "bg-rose-500/20 text-rose-300"
+                          : isHdr
+                            ? "bg-amber-500/20 text-amber-300"
+                            : "bg-sky-500/20 text-sky-300";
+                        const previewBroken = brokenPreviewIds.has(item.id);
                         return (
                           <div
                             key={item.id}
                             className="flex items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5"
                           >
-                            <img
-                              src={item.previewUrl}
-                              alt={item.file.name}
-                              className="h-14 w-14 shrink-0 rounded-md border border-slate-800 object-cover"
-                            />
+                            {previewBroken ? (
+                              <div className="flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-md border border-slate-800 bg-slate-900 text-[10px] font-semibold uppercase text-violet-300">
+                                <ImageIcon className="mb-0.5 h-4 w-4 text-violet-400" />
+                                {ext ? ext.container : item.kind}
+                              </div>
+                            ) : (
+                              <img
+                                src={item.previewUrl}
+                                alt={item.file.name}
+                                onError={() =>
+                                  setBrokenPreviewIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.add(item.id);
+                                    return next;
+                                  })
+                                }
+                                className="h-14 w-14 shrink-0 rounded-md border border-slate-800 object-cover"
+                              />
+                            )}
                             <div className="min-w-0 flex-1 space-y-1">
                               <div className="flex items-center gap-1.5">
                                 <span
-                                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                                    isHdr
-                                      ? "bg-amber-500/20 text-amber-300"
-                                      : "bg-sky-500/20 text-sky-300"
-                                  }`}
+                                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${badgeClass}`}
                                 >
-                                  {isHdr ? t("roleHdr") : t("roleSdr")}
+                                  {roleBadge}
                                 </span>
                                 <span className="truncate text-xs font-medium text-slate-100">
                                   {item.file.name}
@@ -901,6 +977,21 @@ export default function App() {
                                           0,
                                         )}{" "}
                                         nits
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                                {ext && (
+                                  <>
+                                    <span>
+                                      {ext.width}×{ext.height} (
+                                      {formatMegapixels(ext.width, ext.height)})
+                                    </span>
+                                    <span>{ext.bitDepth}-bit</span>
+                                    <span>{gamutLabel(ext.gamut)}</span>
+                                    {ext.isHdr && (
+                                      <span className="text-amber-300/90">
+                                        ~{ext.nominalPeakNits.toFixed(0)} nits
                                       </span>
                                     )}
                                   </>

@@ -23,9 +23,10 @@ const translations: TranslationDict = {
     tabMotion: "Motion Photo",
     bakeTitle: "HDR + SDR ➜ UltraHDR",
     bakeDescription:
-      "Drop an HDR gain-map JPEG and an SDR JPEG. Ordering is auto-detected and the SDR base bitstream is reused losslessly.",
-    dropBakeHint: "Drop two JPEGs here, or click to browse",
-    dropBakeSub: "You can also add them one by one (HDR + SDR)",
+      "Drop an HDR image (GainMap JPEG, 16-bit PQ/HLG/Linear PNG, or JPEG XL) and an SDR JPEG. Ordering is auto-detected and the SDR base bitstream is reused losslessly.",
+    dropBakeHint: "Drop HDR + SDR files here, or click to browse",
+    dropBakeSub:
+      "Supports GainMap JPEG, 16-bit PNG (PQ/HLG), or JXL + SDR JPEG",
     dropMotionHint:
       "Drop a JPEG photo and an MP4/MOV video, or click to browse",
     dropMotionSub: "Supports both plain JPEGs and UltraHDR JPEGs",
@@ -37,9 +38,11 @@ const translations: TranslationDict = {
     rolePhoto: "JPEG Photo",
     roleVideo: "Video Clip",
     warnBothHdr:
-      "Both files already contain GainMaps. Please provide one HDR JPEG and one plain SDR JPEG.",
+      "Both files are HDR inputs. Please provide one HDR file (GainMap JPEG / PNG / JXL) and one plain SDR JPEG.",
     warnNeitherHdr:
-      "Neither file contains ISO 21496-1 / XMP GainMap metadata. Please include an HDR gain-map JPEG.",
+      "Neither file is recognized as HDR (ISO 21496-1 / XMP GainMap JPEG, or PQ/HLG/Linear PNG / JXL).",
+    warnNeedSdrJpeg:
+      "The SDR base image must be a plain JPEG so its bitstream can be preserved losslessly.",
     warnResMismatch:
       "Resolution mismatch: {a} vs {b}. Both images must have identical dimensions.",
     warnNeedPhotoAndVideo:
@@ -102,7 +105,7 @@ const translations: TranslationDict = {
     languageLabel: "Language",
     statusIdle: "Idle",
     statusPreparing: "Preparing…",
-    statusNeedTwoJpegs: "Please choose two JPEG files",
+    statusNeedTwoJpegs: "Please choose one HDR and one SDR JPEG file",
     statusNeedPhotoVideo: "Please choose both photo and video",
     statusDone: "Done",
     statusError: "Error",
@@ -137,7 +140,7 @@ const translations: TranslationDict = {
     batchStatIgnored: "Ignored outputs",
     batchDropHint: "Drop an export folder here, or click Open Folder",
     batchDropSub:
-      "Auto-pairs HDR + SDR via XMP OriginalDocumentID (with stem fallback) and ignores existing *-merge.jpg / *-motion.jpg files.",
+      "Auto-pairs SDR JPEG with HDR JPEG / 16-bit PNG / JXL via XMP OriginalDocumentID (with stem fallback) and ignores existing *-merge.jpg / *-motion.jpg files.",
     batchReopenLast: "Reopen “{name}”",
     batchScanning: "Scanning folder headers…",
     batchSelectPending: "Select Pending",
@@ -149,7 +152,7 @@ const translations: TranslationDict = {
     batchFinished: "Batch complete",
     batchNoPairsTitle: "No HDR + SDR pairs found",
     batchNoPairsDesc:
-      "Make sure the folder contains matching SDR and HDR GainMap JPEGs with identical resolutions.",
+      "Make sure the folder contains matching SDR JPEGs and HDR files (GainMap JPEG, 16-bit PQ/HLG PNG, or JXL) with identical resolutions.",
     batchMatchStem: "Stem",
     batchStatusReady: "Ready",
     batchStatusSkipped: "Skipped",
@@ -177,9 +180,9 @@ const translations: TranslationDict = {
     tabMotion: "动态照片",
     bakeTitle: "HDR + SDR ➜ UltraHDR",
     bakeDescription:
-      "拖入一张 HDR 增益图 JPEG 和一张 SDR JPEG，自动识别顺序，原 SDR 码流无损透传。",
-    dropBakeHint: "拖入两张 JPEG，或点击选择文件",
-    dropBakeSub: "也支持分两次逐张添加（HDR + SDR）",
+      "拖入一张 HDR 图像（增益图 JPEG、16 位 PQ/HLG/Linear PNG 或 JPEG XL）和一张 SDR JPEG，自动识别顺序，原 SDR 码流无损透传。",
+    dropBakeHint: "拖入 HDR 与 SDR 图像，或点击选择文件",
+    dropBakeSub: "支持增益图 JPEG / 16 位 PNG（PQ/HLG）/ JXL + SDR JPEG",
     dropMotionHint: "拖入一张 JPEG 照片和一段 MP4/MOV 视频，或点击选择",
     dropMotionSub: "同时支持普通 JPEG 与 UltraHDR（自动维护 GainMap 与 MPF）",
     clearAll: "清空",
@@ -190,9 +193,10 @@ const translations: TranslationDict = {
     rolePhoto: "JPEG 照片",
     roleVideo: "视频片段",
     warnBothHdr:
-      "两张图都包含增益图（GainMap），请提供一张 HDR 增益图和一张普通 SDR 图。",
+      "两张图都是 HDR 输入，请提供一张 HDR 图像（增益图 JPEG / PNG / JXL）和一张普通 SDR JPEG。",
     warnNeitherHdr:
-      "两张图都未检测到 ISO 21496-1 / XMP 增益图元数据，请确认包含 HDR 增益图。",
+      "两张图均未识别为 HDR（需包含 ISO 21496-1 / XMP 增益图 JPEG，或 PQ/HLG/Linear PNG / JXL）。",
+    warnNeedSdrJpeg: "SDR 本体必须是普通 JPEG 文件，以便无损复用原始码流。",
     warnResMismatch:
       "分辨率不一致：{a} 与 {b}，两张照片的像素尺寸必须完全相同。",
     warnNeedPhotoAndVideo: "请提供一张 JPEG 照片和一段 MP4/MOV 视频。",
@@ -251,7 +255,7 @@ const translations: TranslationDict = {
     languageLabel: "语言",
     statusIdle: "空闲",
     statusPreparing: "准备中…",
-    statusNeedTwoJpegs: "请选择两张 JPEG 文件",
+    statusNeedTwoJpegs: "请选择一张 HDR 图像和一张 SDR JPEG",
     statusNeedPhotoVideo: "请选择照片和视频",
     statusDone: "完成",
     statusError: "错误",
@@ -286,7 +290,7 @@ const translations: TranslationDict = {
     batchStatIgnored: "已忽略输出",
     batchDropHint: "拖入 Lightroom 导出文件夹，或点击选择目录",
     batchDropSub:
-      "通过 XMP OriginalDocumentID（含文件名回退）自动配对 HDR + SDR，并自动忽略已有的 *-merge.jpg / *-motion.jpg。",
+      "通过 XMP OriginalDocumentID（含文件名回退）自动配对 SDR JPEG 与 HDR JPEG / 16 位 PNG / JXL，并自动忽略已有的 *-merge.jpg / *-motion.jpg。",
     batchReopenLast: "恢复上次目录「{name}」",
     batchScanning: "正在快速扫描文件头…",
     batchSelectPending: "仅选未导出",
@@ -298,7 +302,7 @@ const translations: TranslationDict = {
     batchFinished: "批量合成已完成",
     batchNoPairsTitle: "未找到可配对的 HDR + SDR 照片",
     batchNoPairsDesc:
-      "请确认所选目录中包含分辨率一致的 SDR 普通图与 HDR 增益图 JPEG。",
+      "请确认所选目录中包含分辨率一致的 SDR 普通 JPEG 与 HDR 图像（增益图 JPEG、16 位 PQ/HLG PNG 或 JXL）。",
     batchMatchStem: "文件名",
     batchStatusReady: "待处理",
     batchStatusSkipped: "已跳过",
@@ -326,9 +330,9 @@ const translations: TranslationDict = {
     tabMotion: "動態照片",
     bakeTitle: "HDR + SDR ➜ UltraHDR",
     bakeDescription:
-      "拖入一張 HDR 增益圖 JPEG 與一張 SDR JPEG，自動辨識順序並無損複用 SDR 本體。",
-    dropBakeHint: "拖入兩張 JPEG，或點擊選擇檔案",
-    dropBakeSub: "也支援分兩次逐張加入（HDR + SDR）",
+      "拖入一張 HDR 影像（增益圖 JPEG、16 位元 PQ/HLG/Linear PNG 或 JPEG XL）與一張 SDR JPEG，自動辨識順序並無損複用 SDR 本體。",
+    dropBakeHint: "拖入 HDR 與 SDR 影像，或點擊選擇檔案",
+    dropBakeSub: "支援增益圖 JPEG / 16 位元 PNG（PQ/HLG）/ JXL + SDR JPEG",
     dropMotionHint: "拖入一張 JPEG 照片與一段 MP4/MOV 影片，或點擊選擇",
     dropMotionSub: "同時支援一般 JPEG 與 UltraHDR（自動保留 GainMap 與 MPF）",
     clearAll: "清除",
@@ -339,9 +343,10 @@ const translations: TranslationDict = {
     rolePhoto: "JPEG 照片",
     roleVideo: "影片片段",
     warnBothHdr:
-      "兩張圖都包含增益圖（GainMap），請提供一張 HDR 增益圖與一張一般 SDR 圖。",
+      "兩張圖都是 HDR 輸入，請提供一張 HDR 影像（增益圖 JPEG / PNG / JXL）與一張一般 SDR JPEG。",
     warnNeitherHdr:
-      "兩張圖皆未偵測到 ISO 21496-1 / XMP 增益圖中繼資料，請確認包含 HDR 增益圖。",
+      "兩張圖皆未辨識為 HDR（需為 ISO 21496-1 / XMP 增益圖 JPEG，或 PQ/HLG/Linear PNG / JXL）。",
+    warnNeedSdrJpeg: "SDR 本體必須是一般 JPEG 檔案，才能無損複用原始位元流。",
     warnResMismatch:
       "解析度不一致：{a} 與 {b}，兩張照片的像素尺寸必須完全相同。",
     warnNeedPhotoAndVideo: "請提供一張 JPEG 照片與一段 MP4/MOV 影片。",
@@ -400,7 +405,7 @@ const translations: TranslationDict = {
     languageLabel: "語言",
     statusIdle: "閒置",
     statusPreparing: "準備中…",
-    statusNeedTwoJpegs: "請選擇兩張 JPEG 檔",
+    statusNeedTwoJpegs: "請選擇一張 HDR 影像與一張 SDR JPEG",
     statusNeedPhotoVideo: "請選擇照片與影片",
     statusDone: "完成",
     statusError: "錯誤",
@@ -435,7 +440,7 @@ const translations: TranslationDict = {
     batchStatIgnored: "已忽略輸出",
     batchDropHint: "拖入 Lightroom 匯出資料夾，或點擊選擇目錄",
     batchDropSub:
-      "透過 XMP OriginalDocumentID（含檔名回退）自動配對 HDR + SDR，並自動忽略已有的 *-merge.jpg / *-motion.jpg。",
+      "透過 XMP OriginalDocumentID（含檔名回退）自動配對 SDR JPEG 與 HDR JPEG / 16 位元 PNG / JXL，並自動忽略已有的 *-merge.jpg / *-motion.jpg。",
     batchReopenLast: "恢復上次目錄「{name}」",
     batchScanning: "正在快速掃描檔頭…",
     batchSelectPending: "僅選未匯出",
@@ -447,7 +452,7 @@ const translations: TranslationDict = {
     batchFinished: "批次合成已完成",
     batchNoPairsTitle: "未找到可配對的 HDR + SDR 照片",
     batchNoPairsDesc:
-      "請確認所選目錄中包含解析度一致的 SDR 一般圖與 HDR 增益圖 JPEG。",
+      "請確認所選目錄中包含解析度一致的 SDR 一般 JPEG 與 HDR 影像（增益圖 JPEG、16 位元 PQ/HLG PNG 或 JXL）。",
     batchMatchStem: "檔名",
     batchStatusReady: "待處理",
     batchStatusSkipped: "已略過",
@@ -475,9 +480,9 @@ const translations: TranslationDict = {
     tabMotion: "モーションフォト",
     bakeTitle: "HDR + SDR ➜ UltraHDR",
     bakeDescription:
-      "HDR ゲインマップ JPEG と SDR JPEG をドロップ。順序は自動判定され、SDR 本体は再圧縮せず無劣化保持されます。",
-    dropBakeHint: "2 枚の JPEG をドロップ、またはクリックして選択",
-    dropBakeSub: "1 枚ずつ追加することもできます（HDR + SDR）",
+      "HDR 画像（ゲインマップ JPEG、16-bit PQ/HLG/Linear PNG、または JPEG XL）と SDR JPEG をドロップ。順序は自動判定され、SDR 本体は無劣化保持されます。",
+    dropBakeHint: "HDR と SDR の画像をドロップ、またはクリックして選択",
+    dropBakeSub: "GainMap JPEG / 16-bit PNG (PQ/HLG) / JXL + SDR JPEG に対応",
     dropMotionHint: "JPEG 写真と MP4/MOV 動画をドロップ、またはクリック",
     dropMotionSub: "通常の JPEG と UltraHDR JPEG の両方に対応",
     clearAll: "クリア",
@@ -488,9 +493,11 @@ const translations: TranslationDict = {
     rolePhoto: "JPEG 写真",
     roleVideo: "動画クリップ",
     warnBothHdr:
-      "両方の画像にゲインマップが含まれています。HDR 画像 1 枚と通常の SDR 画像 1 枚を選択してください。",
+      "両方のファイルが HDR 入力です。HDR 画像（GainMap JPEG / PNG / JXL）1 枚と通常の SDR JPEG 1 枚を選択してください。",
     warnNeitherHdr:
-      "ISO 21496-1 / XMP ゲインマップが検出されませんでした。HDR ゲインマップ JPEG を含めてください。",
+      "HDR 画像が検出されませんでした（ISO 21496-1 / XMP ゲインマップ JPEG、または PQ/HLG/Linear PNG / JXL が必要です）。",
+    warnNeedSdrJpeg:
+      "SDR ベース画像は無劣化保持のため通常の JPEG ファイルである必要があります。",
     warnResMismatch:
       "解像度が一致しません: {a} と {b}。同じサイズの画像を指定してください。",
     warnNeedPhotoAndVideo:
@@ -552,7 +559,7 @@ const translations: TranslationDict = {
     languageLabel: "言語",
     statusIdle: "待機中",
     statusPreparing: "準備中…",
-    statusNeedTwoJpegs: "2 枚の JPEG を選択してください",
+    statusNeedTwoJpegs: "HDR 画像と SDR JPEG の 2 枚を選択してください",
     statusNeedPhotoVideo: "写真と動画を選択してください",
     statusDone: "完了",
     statusError: "エラー",
@@ -587,7 +594,7 @@ const translations: TranslationDict = {
     batchStatIgnored: "無視した出力",
     batchDropHint: "書き出しフォルダをドロップ、またはフォルダを選択",
     batchDropSub:
-      "XMP OriginalDocumentID（ファイル名フォールバック付き）で自動ペアリングし、既存の *-merge.jpg / *-motion.jpg を無視します。",
+      "XMP OriginalDocumentID（ファイル名フォールバック付き）で SDR JPEG と HDR JPEG / 16-bit PNG / JXL を自動ペアリングし、既存の *-merge.jpg / *-motion.jpg を無視します。",
     batchReopenLast: "前回のフォルダ「{name}」を開く",
     batchScanning: "ヘッダーを高速スキャン中…",
     batchSelectPending: "未処理のみ選択",
@@ -599,7 +606,7 @@ const translations: TranslationDict = {
     batchFinished: "一括処理が完了しました",
     batchNoPairsTitle: "HDR + SDR ペアが見つかりません",
     batchNoPairsDesc:
-      "同一解像度の SDR 画像と HDR ゲインマップ JPEG が含まれているか確認してください。",
+      "同一解像度の SDR JPEG と HDR 画像（ゲインマップ JPEG、16-bit PQ/HLG PNG、または JXL）が含まれているか確認してください。",
     batchMatchStem: "ファイル名",
     batchStatusReady: "待機",
     batchStatusSkipped: "スキップ",
@@ -627,9 +634,9 @@ const translations: TranslationDict = {
     tabMotion: "모션 포토",
     bakeTitle: "HDR + SDR ➜ UltraHDR",
     bakeDescription:
-      "HDR 게인맵 JPEG와 SDR JPEG를 드롭하세요. 순서를 자동 감지하며 SDR 원본 스트림은 무손실 유지됩니다.",
-    dropBakeHint: "JPEG 2장을 드롭하거나 클릭하여 선택",
-    dropBakeSub: "한 장씩 나누어 추가할 수도 있습니다 (HDR + SDR)",
+      "HDR 이미지(게인맵 JPEG, 16비트 PQ/HLG/Linear PNG 또는 JPEG XL)와 SDR JPEG를 드롭하세요. 순서를 자동 감지하며 SDR 원본 스트림은 무손실 유지됩니다.",
+    dropBakeHint: "HDR + SDR 이미지를 드롭하거나 클릭하여 선택",
+    dropBakeSub: "GainMap JPEG / 16비트 PNG (PQ/HLG) / JXL + SDR JPEG 지원",
     dropMotionHint: "JPEG 사진과 MP4/MOV 영상을 드롭하거나 클릭하여 선택",
     dropMotionSub: "일반 JPEG 및 UltraHDR JPEG 모두 지원",
     clearAll: "초기화",
@@ -640,9 +647,11 @@ const translations: TranslationDict = {
     rolePhoto: "JPEG 사진",
     roleVideo: "영상 클립",
     warnBothHdr:
-      "두 파일 모두 게인맵을 포함합니다. HDR JPEG 1장과 일반 SDR JPEG 1장을 선택하세요.",
+      "두 파일 모두 HDR 입력입니다. HDR 이미지(GainMap JPEG / PNG / JXL) 1장과 일반 SDR JPEG 1장을 선택하세요.",
     warnNeitherHdr:
-      "두 파일에서 ISO 21496-1 / XMP 게인맵을 찾을 수 없습니다. HDR 게인맵 JPEG를 포함하세요.",
+      "HDR 입력이 감지되지 않았습니다(ISO 21496-1 / XMP 게인맵 JPEG 또는 PQ/HLG/Linear PNG / JXL 필요).",
+    warnNeedSdrJpeg:
+      "무손실 비트스트림 유지를 위해 SDR 원본은 일반 JPEG 파일이어야 합니다.",
     warnResMismatch:
       "해상도 불일치: {a} vs {b}. 두 사진의 크기가 동일해야 합니다.",
     warnNeedPhotoAndVideo: "JPEG 사진 1장과 MP4/MOV 영상 1개를 선택하세요.",
@@ -701,7 +710,7 @@ const translations: TranslationDict = {
     languageLabel: "언어",
     statusIdle: "대기 중",
     statusPreparing: "준비 중…",
-    statusNeedTwoJpegs: "JPEG 두 개를 선택하세요",
+    statusNeedTwoJpegs: "HDR 파일 1개와 SDR JPEG 1개를 선택하세요",
     statusNeedPhotoVideo: "사진과 영상을 선택하세요",
     statusDone: "완료",
     statusError: "오류",
@@ -736,7 +745,7 @@ const translations: TranslationDict = {
     batchStatIgnored: "무시된 출력",
     batchDropHint: "내보내기 폴더를 드롭하거나 폴더 열기를 클릭하세요",
     batchDropSub:
-      "XMP OriginalDocumentID(파일명 폴백 포함)로 HDR + SDR을 자동 매칭하고 기존 *-merge.jpg / *-motion.jpg는 무시합니다.",
+      "XMP OriginalDocumentID(파일명 폴백 포함)로 SDR JPEG와 HDR JPEG / 16비트 PNG / JXL을 자동 매칭하고 기존 *-merge.jpg / *-motion.jpg는 무시합니다.",
     batchReopenLast: "이전 폴더 “{name}” 다시 열기",
     batchScanning: "파일 헤더 빠르게 스캔 중…",
     batchSelectPending: "미처리만 선택",
@@ -748,7 +757,7 @@ const translations: TranslationDict = {
     batchFinished: "일괄 처리 완료",
     batchNoPairsTitle: "HDR + SDR 쌍을 찾지 못했습니다",
     batchNoPairsDesc:
-      "해상도가 동일한 SDR JPEG와 HDR 게인맵 JPEG가 폴더에 들어 있는지 확인하세요.",
+      "해상도가 동일한 SDR JPEG와 HDR 파일(게인맵 JPEG, 16비트 PQ/HLG PNG 또는 JXL)이 폴더에 들어 있는지 확인하세요.",
     batchMatchStem: "파일명",
     batchStatusReady: "대기",
     batchStatusSkipped: "건너뜀",

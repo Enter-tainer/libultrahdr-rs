@@ -1,0 +1,16 @@
+{
+  "name": "ultrahdr-hdr-wasm",
+  "description": "Lightweight WebAssembly decoder for 16-bit PNG (PQ/HLG/Linear) and JPEG XL HDR images",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "files": [
+    "ultrahdr_hdr_wasm_bg.wasm",
+    "ultrahdr_hdr_wasm.js",
+    "ultrahdr_hdr_wasm.d.ts"
+  ],
+  "module": "ultrahdr_hdr_wasm.js",
+  "types": "ultrahdr_hdr_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

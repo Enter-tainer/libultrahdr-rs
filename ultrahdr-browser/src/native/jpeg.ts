@@ -1148,6 +1148,16 @@ export interface QuickJpegInfo {
   subsampling: string;
   gamut: ColorGamut | null;
   hasGainMap: boolean;
+  /** True when the file is an HDR input (UltraHDR GainMap JPEG or PQ/HLG/Linear PNG/JXL). */
+  isHdr?: boolean;
+  /** Present when the image is a non-JPEG container ("png" | "jxl"). */
+  hdrContainer?: "png" | "jxl";
+  /** Transfer function when probed from PNG/JXL. */
+  hdrTransfer?: "pq" | "hlg" | "linear" | "srgb";
+  /** Bit depth per channel when probed from PNG/JXL. */
+  bitDepth?: number;
+  /** Nominal peak brightness in nits when signaled. */
+  nominalPeakNits?: number;
   originalDocumentId: string | null;
 }
 
@@ -1299,6 +1309,7 @@ export function inspectJpegHeaderQuick(
     subsampling,
     gamut: detectIccColorGamut(iccProfile),
     hasGainMap,
+    isHdr: hasGainMap,
     originalDocumentId,
   };
 }

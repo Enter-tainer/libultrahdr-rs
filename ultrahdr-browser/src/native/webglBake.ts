@@ -18,6 +18,14 @@ import {
   parseJpegImage,
   parseUltraHdrJpeg,
 } from "./jpeg";
+import {
+  decodeExternalHdrF16,
+  detectExternalHdrContainer,
+  externalHdrBadge,
+  probeExternalHdr,
+  type ExternalHdrContainer,
+  type ExternalHdrTransfer,
+} from "./hdrWasm";
 
 export class NativeBakeUnsupportedError extends Error {
   constructor(message: string) {
@@ -165,6 +173,109 @@ vec3 computePixelLogGain(
   float hdrY = dot(hdrNits, lumaWeights);
   float g = computeGainScalar(sdrY, hdrY);
   return vec3(g);
+}
+
+vec3 computeDirectPixelLogGain(
+  vec3 hdrLinRaw,
+  vec3 sdrBaseGamma,
+  mat3 hdrToSdr,
+  vec3 lumaWeights,
+  int multichannel
+) {
+  vec3 hdrLin = max(hdrToSdr * max(hdrLinRaw, vec3(0.0)), vec3(0.0));
+  vec3 sdrLin = max(srgbToLinear(sdrBaseGamma), vec3(0.0));
+
+  vec3 hdrNits = hdrLin * 203.0;
+  vec3 sdrNits = sdrLin * 203.0;
+
+  if (multichannel != 0) {
+    return vec3(
+      computeGainScalar(sdrNits.r, hdrNits.r),
+      computeGainScalar(sdrNits.g, hdrNits.g),
+      computeGainScalar(sdrNits.b, hdrNits.b)
+    );
+  }
+  float sdrY = dot(sdrNits, lumaWeights);
+  float hdrY = dot(hdrNits, lumaWeights);
+  float g = computeGainScalar(sdrY, hdrY);
+  return vec3(g);
+}
+`;
+
+// Direct Linear HDR Pass 1 (16-bit PNG / JXL uploaded as RGBA16F normalized to 1.0 == 203 nits).
+const DIRECT_HDR_PASS1_FS = `#version 300 es
+precision highp float;
+
+uniform sampler2D uHdrLinear;
+uniform sampler2D uSdrBase;
+uniform ivec2 uGmSize;
+uniform ivec2 uTileOrigin;
+uniform int uHdrExact;
+uniform mat3 uHdrToSdr;
+uniform vec3 uLumaWeights;
+uniform int uMultichannel;
+
+out vec4 outGain;
+${GAIN_MATH_GLSL}
+
+void main() {
+  ivec2 localCoord = ivec2(gl_FragCoord.xy);
+  vec3 sdrBaseGamma = texelFetch(uSdrBase, localCoord, 0).rgb;
+
+  vec3 hdrLinRaw;
+  if (uHdrExact != 0) {
+    hdrLinRaw = texelFetch(uHdrLinear, localCoord, 0).rgb;
+  } else {
+    vec2 uv = (vec2(uTileOrigin + localCoord) + 0.5) / vec2(uGmSize);
+    hdrLinRaw = texture(uHdrLinear, uv).rgb;
+  }
+
+  vec3 g = computeDirectPixelLogGain(
+    hdrLinRaw, sdrBaseGamma,
+    uHdrToSdr, uLumaWeights, uMultichannel
+  );
+  outGain = vec4(g, 1.0);
+}
+`;
+
+// Direct Linear HDR fused Pass 1+2 for tiled mode.
+const DIRECT_HDR_FUSED_TILE_FS = `#version 300 es
+precision highp float;
+
+uniform sampler2D uHdrLinear;
+uniform sampler2D uSdrBase;
+uniform ivec2 uGmSize;
+uniform ivec2 uTileOrigin;
+uniform int uTileHeight;
+uniform int uHdrExact;
+uniform mat3 uHdrToSdr;
+uniform vec3 uLumaWeights;
+uniform int uMultichannel;
+uniform vec3 uMinGain;
+uniform vec3 uMaxGain;
+
+out vec4 outColor;
+${GAIN_MATH_GLSL}
+
+void main() {
+  ivec2 dst = ivec2(gl_FragCoord.xy);
+  ivec2 localCoord = ivec2(dst.x, uTileHeight - 1 - dst.y);
+  vec3 sdrBaseGamma = texelFetch(uSdrBase, localCoord, 0).rgb;
+
+  vec3 hdrLinRaw;
+  if (uHdrExact != 0) {
+    hdrLinRaw = texelFetch(uHdrLinear, localCoord, 0).rgb;
+  } else {
+    vec2 uv = (vec2(uTileOrigin + localCoord) + 0.5) / vec2(uGmSize);
+    hdrLinRaw = texture(uHdrLinear, uv).rgb;
+  }
+
+  vec3 g = computeDirectPixelLogGain(
+    hdrLinRaw, sdrBaseGamma,
+    uHdrToSdr, uLumaWeights, uMultichannel
+  );
+  vec3 norm = clamp((g - uMinGain) / (uMaxGain - uMinGain), vec3(0.0), vec3(1.0));
+  outColor = vec4(norm, 1.0);
 }
 `;
 
@@ -369,20 +480,40 @@ interface GainUniforms {
   multichannel: WebGLUniformLocation | null;
 }
 
+interface DirectGainUniforms {
+  hdrLinear: WebGLUniformLocation | null;
+  sdrBase: WebGLUniformLocation | null;
+  gmSize: WebGLUniformLocation | null;
+  tileOrigin: WebGLUniformLocation | null;
+  hdrExact: WebGLUniformLocation | null;
+  hdrToSdr: WebGLUniformLocation | null;
+  lumaWeights: WebGLUniformLocation | null;
+  multichannel: WebGLUniformLocation | null;
+}
+
 interface CachedGlState {
   canvas: OffscreenCanvas;
   gl: WebGL2RenderingContext;
   maxTexSize: number;
   hasFloat: boolean;
   hasHalfFloat: boolean;
+  hasHalfFloatLinear: boolean;
   vao: WebGLVertexArrayObject;
   fbo: WebGLFramebuffer;
   prog1: WebGLProgram;
   progFused: WebGLProgram;
+  progDirect1: WebGLProgram;
+  progDirectFused: WebGLProgram;
   progReduce: WebGLProgram;
   prog2: WebGLProgram;
   u1: GainUniforms;
   uFused: GainUniforms & {
+    tileHeight: WebGLUniformLocation | null;
+    minGain: WebGLUniformLocation | null;
+    maxGain: WebGLUniformLocation | null;
+  };
+  uDirect1: DirectGainUniforms;
+  uDirectFused: DirectGainUniforms & {
     tileHeight: WebGLUniformLocation | null;
     minGain: WebGLUniformLocation | null;
     maxGain: WebGLUniformLocation | null;
@@ -400,10 +531,9 @@ interface CachedGlState {
   };
 }
 
-interface ParsedPair {
+interface ParsedPairBase {
   pairKey: string;
   hdrName: string;
-  hdr: ParsedUltraHdr;
   hdrGamut: ColorGamut;
   sdrBytes: Uint8Array;
   sdrParsed: ParsedJpegImage;
@@ -412,7 +542,23 @@ interface ParsedPair {
   fullH: number;
 }
 
-interface DecodedBitmaps {
+interface ParsedGainMapPair extends ParsedPairBase {
+  kind: "gainmap";
+  hdr: ParsedUltraHdr;
+}
+
+interface ParsedExternalHdrPair extends ParsedPairBase {
+  kind: "external";
+  hdrBytes: Uint8Array;
+  hdrContainer: ExternalHdrContainer;
+  hdrTransfer: ExternalHdrTransfer;
+  nominalPeakNits: number;
+}
+
+type ParsedPair = ParsedGainMapPair | ParsedExternalHdrPair;
+
+interface DecodedGainMapBitmaps {
+  kind: "gainmap";
   scale: number;
   gmW: number;
   gmH: number;
@@ -420,6 +566,20 @@ interface DecodedBitmaps {
   hdrGmBmp: ImageBitmap;
   sdrBaseBmp: ImageBitmap;
 }
+
+interface DecodedExternalHdrData {
+  kind: "external";
+  scale: number;
+  gmW: number;
+  gmH: number;
+  hdrWidth: number;
+  hdrHeight: number;
+  measuredPeakNits: number;
+  hdrRgbaF16: Uint16Array;
+  sdrBaseBmp: ImageBitmap;
+}
+
+type DecodedBitmaps = DecodedGainMapBitmaps | DecodedExternalHdrData;
 
 interface CachedDecodeEntry {
   pairKey: string;
@@ -451,9 +611,13 @@ let cacheGeneration = 0;
 
 function closeBitmaps(bmps: DecodedBitmaps | null) {
   if (!bmps) return;
-  bmps.hdrBaseBmp.close();
-  bmps.hdrGmBmp.close();
-  bmps.sdrBaseBmp.close();
+  if (bmps.kind === "gainmap") {
+    bmps.hdrBaseBmp.close();
+    bmps.hdrGmBmp.close();
+    bmps.sdrBaseBmp.close();
+  } else {
+    bmps.sdrBaseBmp.close();
+  }
 }
 
 function dropDecodedCache() {
@@ -480,11 +644,66 @@ export function hasCachedPairNative(pairKey: string): boolean {
   return cachedPair !== null && cachedPair.pairKey === pairKey;
 }
 
-function parseInputPair(
+async function parseInputPair(
   pairKey: string,
   fileA: { name: string; bytes: Uint8Array },
   fileB: { name: string; bytes: Uint8Array },
-): ParsedPair {
+): Promise<ParsedPair> {
+  const extA = detectExternalHdrContainer(fileA.bytes);
+  const extB = detectExternalHdrContainer(fileB.bytes);
+  if (extA && extB) {
+    throw new Error(
+      "Both inputs are PNG/JXL images; provide one HDR input (PNG/JXL/UltraHDR JPEG) and one plain SDR JPEG.",
+    );
+  }
+
+  if (extA || extB) {
+    const hdrFile = extA ? fileA : fileB;
+    const sdrFile = extA ? fileB : fileA;
+    if (parseUltraHdrJpeg(sdrFile.bytes)) {
+      throw new Error(
+        "Both inputs are HDR; provide one HDR input and one plain SDR JPEG.",
+      );
+    }
+    const sdrParsed = parseJpegImage(sdrFile.bytes, 0);
+    if (!sdrParsed || sdrParsed.width === 0 || sdrParsed.height === 0) {
+      throw new Error("SDR input must be a valid JPEG.");
+    }
+
+    const probed = await probeExternalHdr(hdrFile.bytes);
+    if (!probed.isHdr) {
+      throw new Error(
+        `HDR input "${hdrFile.name}" does not use an HDR transfer function (detected ${externalHdrBadge(probed.container, probed.transfer)}).`,
+      );
+    }
+    const fullW = sdrParsed.width;
+    const fullH = sdrParsed.height;
+    if (probed.width !== fullW || probed.height !== fullH) {
+      throw new Error(
+        `Resolution mismatch: HDR is ${probed.width}x${probed.height}, SDR is ${fullW}x${fullH}`,
+      );
+    }
+
+    const sdrGamut: ColorGamut =
+      detectIccColorGamut(sdrParsed.iccProfile) ?? "p3";
+
+    return {
+      kind: "external",
+      pairKey,
+      hdrName: hdrFile.name,
+      hdrBytes: hdrFile.bytes,
+      hdrContainer: probed.container,
+      hdrTransfer: probed.transfer,
+      hdrGamut: probed.gamut,
+      nominalPeakNits: probed.nominalPeakNits,
+      sdrBytes: sdrFile.bytes,
+      sdrParsed,
+      sdrGamut,
+      fullW,
+      fullH,
+    };
+  }
+
   const hdrA = parseUltraHdrJpeg(fileA.bytes);
   const hdrB = parseUltraHdrJpeg(fileB.bytes);
   if (hdrA && hdrB) {
@@ -494,7 +713,7 @@ function parseInputPair(
   }
   if (!hdrA && !hdrB) {
     throw new Error(
-      "Could not find ISO 21496-1 or XMP gain map metadata in either input.",
+      "Could not find ISO 21496-1 / XMP gain map metadata or an HDR PNG/JXL in either input.",
     );
   }
 
@@ -524,6 +743,7 @@ function parseInputPair(
     detectIccColorGamut(sdrParsed.iccProfile) ?? "p3";
 
   return {
+    kind: "gainmap",
     pairKey,
     hdrName,
     hdr,
@@ -567,6 +787,50 @@ function getOrStartDecode(
           premultiplyAlpha: "none",
         };
 
+  if (pair.kind === "external") {
+    const entry: CachedDecodeEntry = {
+      pairKey: pair.pairKey,
+      scale,
+      generation: gen,
+      resolved: null,
+      promise: Promise.all([
+        decodeExternalHdrF16(pair.hdrBytes),
+        createImageBitmap(
+          createDecodeBlobWithoutExif(pair.sdrBytes, pair.sdrParsed),
+          baseDecodeOpts,
+        ),
+      ]).then(
+        ([hdrDecoded, sdrBaseBmp]) => {
+          const result: DecodedExternalHdrData = {
+            kind: "external",
+            scale,
+            gmW,
+            gmH,
+            hdrWidth: hdrDecoded.width,
+            hdrHeight: hdrDecoded.height,
+            measuredPeakNits: hdrDecoded.measuredPeakNits,
+            hdrRgbaF16: hdrDecoded.rgbaF16,
+            sdrBaseBmp,
+          };
+          if (gen !== cacheGeneration || cachedDecode !== entry) {
+            closeBitmaps(result);
+            throw new Error("Pre-decode cancelled");
+          }
+          entry.resolved = result;
+          return result;
+        },
+        (err) => {
+          if (cachedDecode === entry) {
+            cachedDecode = null;
+          }
+          throw err;
+        },
+      ),
+    };
+    cachedDecode = entry;
+    return { entry, cacheHit: false };
+  }
+
   const shouldResizeSrcGm =
     pair.hdr.gainMap.width > gmW || pair.hdr.gainMap.height > gmH;
   const gmDecodeOpts: ImageBitmapOptions = shouldResizeSrcGm
@@ -602,7 +866,8 @@ function getOrStartDecode(
       ),
     ]).then(
       ([hdrBaseBmp, hdrGmBmp, sdrBaseBmp]) => {
-        const result: DecodedBitmaps = {
+        const result: DecodedGainMapBitmaps = {
+          kind: "gainmap",
           scale,
           gmW,
           gmH,
@@ -649,7 +914,7 @@ export async function prepareBakeNative(
   const normalizedScale = Math.max(1, Math.floor(scale));
   if (!cachedPair || cachedPair.pairKey !== pairKey) {
     dropDecodedCache();
-    cachedPair = parseInputPair(pairKey, fileA, fileB);
+    cachedPair = await parseInputPair(pairKey, fileA, fileB);
   }
   const { entry } = getOrStartDecode(cachedPair, normalizedScale);
   await entry.promise;
@@ -679,6 +944,26 @@ function queryGainUniforms(
   gl.uniform1i(u.hdrBase, 0);
   gl.uniform1i(u.hdrGainMap, 1);
   gl.uniform1i(u.sdrBase, 2);
+  return u;
+}
+
+function queryDirectGainUniforms(
+  gl: WebGL2RenderingContext,
+  prog: WebGLProgram,
+): DirectGainUniforms {
+  gl.useProgram(prog);
+  const u: DirectGainUniforms = {
+    hdrLinear: gl.getUniformLocation(prog, "uHdrLinear"),
+    sdrBase: gl.getUniformLocation(prog, "uSdrBase"),
+    gmSize: gl.getUniformLocation(prog, "uGmSize"),
+    tileOrigin: gl.getUniformLocation(prog, "uTileOrigin"),
+    hdrExact: gl.getUniformLocation(prog, "uHdrExact"),
+    hdrToSdr: gl.getUniformLocation(prog, "uHdrToSdr"),
+    lumaWeights: gl.getUniformLocation(prog, "uLumaWeights"),
+    multichannel: gl.getUniformLocation(prog, "uMultichannel"),
+  };
+  gl.uniform1i(u.hdrLinear, 0);
+  gl.uniform1i(u.sdrBase, 1);
   return u;
 }
 
@@ -718,6 +1003,9 @@ function getOrCreateGlState(canvasW: number, canvasH: number): CachedGlState {
       "GPU lacks float render target support (EXT_color_buffer_float)",
     );
   }
+  const hasHalfFloatLinear = Boolean(
+    gl.getExtension("OES_texture_half_float_linear"),
+  );
 
   const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
   const vao = gl.createVertexArray();
@@ -728,6 +1016,12 @@ function getOrCreateGlState(canvasW: number, canvasH: number): CachedGlState {
 
   const prog1 = createProgram(gl, FULLSCREEN_VS, PASS1_FS);
   const progFused = createProgram(gl, FULLSCREEN_VS, FUSED_TILE_FS);
+  const progDirect1 = createProgram(gl, FULLSCREEN_VS, DIRECT_HDR_PASS1_FS);
+  const progDirectFused = createProgram(
+    gl,
+    FULLSCREEN_VS,
+    DIRECT_HDR_FUSED_TILE_FS,
+  );
   const progReduce = createProgram(gl, FULLSCREEN_VS, REDUCE_FS);
   const prog2 = createProgram(gl, FULLSCREEN_VS, PASS2_FS);
 
@@ -738,6 +1032,15 @@ function getOrCreateGlState(canvasW: number, canvasH: number): CachedGlState {
     tileHeight: gl.getUniformLocation(progFused, "uTileHeight"),
     minGain: gl.getUniformLocation(progFused, "uMinGain"),
     maxGain: gl.getUniformLocation(progFused, "uMaxGain"),
+  };
+
+  const uDirect1 = queryDirectGainUniforms(gl, progDirect1);
+  const uDirectFusedBase = queryDirectGainUniforms(gl, progDirectFused);
+  const uDirectFused = {
+    ...uDirectFusedBase,
+    tileHeight: gl.getUniformLocation(progDirectFused, "uTileHeight"),
+    minGain: gl.getUniformLocation(progDirectFused, "uMinGain"),
+    maxGain: gl.getUniformLocation(progDirectFused, "uMaxGain"),
   };
 
   gl.useProgram(progReduce);
@@ -764,14 +1067,19 @@ function getOrCreateGlState(canvasW: number, canvasH: number): CachedGlState {
     maxTexSize,
     hasFloat,
     hasHalfFloat,
+    hasHalfFloatLinear,
     vao,
     fbo,
     prog1,
     progFused,
+    progDirect1,
+    progDirectFused,
     progReduce,
     prog2,
     u1,
     uFused,
+    uDirect1,
+    uDirectFused,
     uReduce,
     u2,
   };
@@ -815,10 +1123,87 @@ function uploadBitmapTexture(
   return tex;
 }
 
+function uploadHalfFloatTexture(
+  gl: WebGL2RenderingContext,
+  width: number,
+  height: number,
+  data: Uint16Array,
+  linearFilter: boolean,
+): WebGLTexture {
+  const tex = gl.createTexture();
+  if (!tex) throw new Error("Failed to create WebGL2 RGBA16F texture");
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const filter = linearFilter ? gl.LINEAR : gl.NEAREST;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+  gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RGBA16F,
+    width,
+    height,
+    0,
+    gl.RGBA,
+    gl.HALF_FLOAT,
+    data,
+  );
+  return tex;
+}
+
+/**
+ * Extract a `(tileW x tileH)` RGBA16F tile mapped from `(srcW x srcH)` onto `(gmW x gmH)`.
+ * Uses fast scanline copies when 1:1 and center-sampled lookup when downscaling oversized frames.
+ */
+function extractHdrTileF16(
+  src: Uint16Array,
+  srcW: number,
+  srcH: number,
+  gmW: number,
+  gmH: number,
+  tileX: number,
+  tileY: number,
+  tileW: number,
+  tileH: number,
+): Uint16Array {
+  const out = new Uint16Array(tileW * tileH * 4);
+  if (srcW === gmW && srcH === gmH) {
+    const rowElems = tileW * 4;
+    for (let y = 0; y < tileH; y++) {
+      const srcOff = ((tileY + y) * srcW + tileX) * 4;
+      out.set(src.subarray(srcOff, srcOff + rowElems), y * rowElems);
+    }
+    return out;
+  }
+  for (let y = 0; y < tileH; y++) {
+    const sy = Math.min(srcH - 1, Math.floor(((tileY + y + 0.5) * srcH) / gmH));
+    const srcRow = sy * srcW;
+    const dstRow = y * tileW;
+    for (let x = 0; x < tileW; x++) {
+      const sx = Math.min(
+        srcW - 1,
+        Math.floor(((tileX + x + 0.5) * srcW) / gmW),
+      );
+      const sOff = (srcRow + sx) * 4;
+      const dOff = (dstRow + x) * 4;
+      out[dOff] = src[sOff];
+      out[dOff + 1] = src[sOff + 1];
+      out[dOff + 2] = src[sOff + 2];
+      out[dOff + 3] = src[sOff + 3];
+    }
+  }
+  return out;
+}
+
 function bindGainUniforms(
   gl: WebGL2RenderingContext,
   u: GainUniforms,
-  pair: ParsedPair,
+  pair: ParsedGainMapPair,
   gmW: number,
   gmH: number,
   tileX: number,
@@ -838,6 +1223,29 @@ function bindGainUniforms(
   ]);
   gl.uniform3fv(u.srcOffsetSdr, pair.hdr.metadata.offsetSdr);
   gl.uniform3fv(u.srcOffsetHdr, pair.hdr.metadata.offsetHdr);
+  gl.uniformMatrix3fv(
+    u.hdrToSdr,
+    false,
+    toColumnMajorMat3(gamutMatrixRowMajor(pair.hdrGamut, pair.sdrGamut)),
+  );
+  gl.uniform3fv(u.lumaWeights, luminanceWeights(pair.sdrGamut));
+  gl.uniform1i(u.multichannel, multichannel ? 1 : 0);
+}
+
+function bindDirectGainUniforms(
+  gl: WebGL2RenderingContext,
+  u: DirectGainUniforms,
+  pair: ParsedExternalHdrPair,
+  gmW: number,
+  gmH: number,
+  tileX: number,
+  tileY: number,
+  hdrExact: boolean,
+  multichannel: boolean,
+) {
+  gl.uniform2i(u.gmSize, gmW, gmH);
+  gl.uniform2i(u.tileOrigin, tileX, tileY);
+  gl.uniform1i(u.hdrExact, hdrExact ? 1 : 0);
   gl.uniformMatrix3fv(
     u.hdrToSdr,
     false,
@@ -990,8 +1398,8 @@ function cleanupFbo(gl: WebGL2RenderingContext, fbo: WebGLFramebuffer) {
  */
 async function renderTiledGainMap(
   state: CachedGlState,
-  pair: ParsedPair,
-  decoded: DecodedBitmaps,
+  pair: ParsedGainMapPair,
+  decoded: DecodedGainMapBitmaps,
   multichannel: boolean,
   tileSize: number,
 ): Promise<{
@@ -1281,6 +1689,259 @@ async function renderTiledGainMap(
   }
 }
 
+/**
+ * Tiled WebGL2 execution for direct linear HDR inputs (16-bit PNG / JXL) when the
+ * GainMap exceeds TILE_MAX or GPU MAX_TEXTURE_SIZE.
+ */
+async function renderTiledDirectGainMap(
+  state: CachedGlState,
+  pair: ParsedExternalHdrPair,
+  decoded: DecodedExternalHdrData,
+  multichannel: boolean,
+  tileSize: number,
+): Promise<{
+  outputCanvas: OffscreenCanvas;
+  minLog2: number;
+  maxLog2: number;
+  tileCount: number;
+}> {
+  const { gl } = state;
+  const { gmW, gmH, hdrWidth, hdrHeight, hdrRgbaF16, sdrBaseBmp } = decoded;
+
+  const outCanvas = new OffscreenCanvas(gmW, gmH);
+  const outCtx = outCanvas.getContext("2d", { alpha: false });
+  if (!outCtx) {
+    throw new NativeBakeUnsupportedError(
+      `2D OffscreenCanvas unavailable for ${gmW}x${gmH}`,
+    );
+  }
+
+  // Upload full HDR RGBA16F once only when scaling and it fits comfortably in GPU memory
+  const useSharedHdrTex =
+    (hdrWidth !== gmW || hdrHeight !== gmH) &&
+    hdrWidth <= state.maxTexSize &&
+    hdrHeight <= state.maxTexSize &&
+    state.hasHalfFloatLinear &&
+    hdrWidth * hdrHeight <= 16_000_000;
+  const sharedHdrTex = useSharedHdrTex
+    ? uploadHalfFloatTexture(gl, hdrWidth, hdrHeight, hdrRgbaF16, true)
+    : null;
+
+  const tiles: Array<{ x: number; y: number; w: number; h: number }> = [];
+  for (let y = 0; y < gmH; y += tileSize) {
+    const h = Math.min(tileSize, gmH - y);
+    for (let x = 0; x < gmW; x += tileSize) {
+      const w = Math.min(tileSize, gmW - x);
+      tiles.push({ x, y, w, h });
+    }
+  }
+
+  const floatInternalFormat =
+    state.hasFloat && tileSize * tileSize <= 8_000_000
+      ? gl.RGBA32F
+      : gl.RGBA16F;
+
+  let globalMin = 1e9;
+  let globalMax = -1e9;
+
+  try {
+    gl.bindVertexArray(state.vao);
+
+    // Loop 1: Discover global [minLog2, maxLog2] across all tiles
+    for (const tile of tiles) {
+      const sbTile = await createImageBitmap(
+        sdrBaseBmp,
+        tile.x,
+        tile.y,
+        tile.w,
+        tile.h,
+      );
+      const tileTextures: WebGLTexture[] = [];
+      try {
+        const sbTex = uploadBitmapTexture(gl, sbTile, false);
+        tileTextures.push(sbTex);
+        sbTile.close();
+
+        let hdrTex: WebGLTexture;
+        if (sharedHdrTex) {
+          hdrTex = sharedHdrTex;
+        } else {
+          const tileF16 = extractHdrTileF16(
+            hdrRgbaF16,
+            hdrWidth,
+            hdrHeight,
+            gmW,
+            gmH,
+            tile.x,
+            tile.y,
+            tile.w,
+            tile.h,
+          );
+          hdrTex = uploadHalfFloatTexture(gl, tile.w, tile.h, tileF16, false);
+          tileTextures.push(hdrTex);
+        }
+
+        const gainTex = createFloatTexture(
+          gl,
+          tile.w,
+          tile.h,
+          floatInternalFormat,
+        );
+        tileTextures.push(gainTex);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_2D,
+          gainTex,
+          0,
+        );
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT1,
+          gl.TEXTURE_2D,
+          null,
+          0,
+        );
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+        if (
+          gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
+        ) {
+          throw new NativeBakeUnsupportedError("Float FBO incomplete");
+        }
+
+        gl.viewport(0, 0, tile.w, tile.h);
+        gl.useProgram(state.progDirect1);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, hdrTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, sbTex);
+
+        bindDirectGainUniforms(
+          gl,
+          state.uDirect1,
+          pair,
+          gmW,
+          gmH,
+          tile.x,
+          tile.y,
+          !sharedHdrTex,
+          multichannel,
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        const tileMinMax = reduceMinMaxOnGpu(
+          state,
+          gainTex,
+          tile.w,
+          tile.h,
+          floatInternalFormat,
+          multichannel,
+        );
+        globalMin = Math.min(globalMin, tileMinMax.minLog2);
+        globalMax = Math.max(globalMax, tileMinMax.maxLog2);
+      } finally {
+        sbTile.close();
+        for (const tex of tileTextures) gl.deleteTexture(tex);
+        cleanupFbo(gl, state.fbo);
+      }
+    }
+
+    const [minLog2, maxLog2] = finalizeMinMax(globalMin, globalMax);
+
+    // Loop 2: Fused Pass 1+2 directly into WebGL2 canvas -> blit onto 2D output canvas
+    for (const tile of tiles) {
+      if (state.canvas.width !== tile.w || state.canvas.height !== tile.h) {
+        state.canvas.width = tile.w;
+        state.canvas.height = tile.h;
+      }
+
+      const sbTile = await createImageBitmap(
+        sdrBaseBmp,
+        tile.x,
+        tile.y,
+        tile.w,
+        tile.h,
+      );
+      const tileTextures: WebGLTexture[] = [];
+      try {
+        const sbTex = uploadBitmapTexture(gl, sbTile, false);
+        tileTextures.push(sbTex);
+        sbTile.close();
+
+        let hdrTex: WebGLTexture;
+        if (sharedHdrTex) {
+          hdrTex = sharedHdrTex;
+        } else {
+          const tileF16 = extractHdrTileF16(
+            hdrRgbaF16,
+            hdrWidth,
+            hdrHeight,
+            gmW,
+            gmH,
+            tile.x,
+            tile.y,
+            tile.w,
+            tile.h,
+          );
+          hdrTex = uploadHalfFloatTexture(gl, tile.w, tile.h, tileF16, false);
+          tileTextures.push(hdrTex);
+        }
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, tile.w, tile.h);
+        gl.useProgram(state.progDirectFused);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, hdrTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, sbTex);
+
+        bindDirectGainUniforms(
+          gl,
+          state.uDirectFused,
+          pair,
+          gmW,
+          gmH,
+          tile.x,
+          tile.y,
+          !sharedHdrTex,
+          multichannel,
+        );
+        gl.uniform1i(state.uDirectFused.tileHeight, tile.h);
+        gl.uniform3f(state.uDirectFused.minGain, minLog2, minLog2, minLog2);
+        gl.uniform3f(state.uDirectFused.maxGain, maxLog2, maxLog2, maxLog2);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.finish();
+
+        outCtx.drawImage(
+          state.canvas,
+          0,
+          0,
+          tile.w,
+          tile.h,
+          tile.x,
+          tile.y,
+          tile.w,
+          tile.h,
+        );
+      } finally {
+        sbTile.close();
+        for (const tex of tileTextures) gl.deleteTexture(tex);
+      }
+    }
+
+    return {
+      outputCanvas: outCanvas,
+      minLog2,
+      maxLog2,
+      tileCount: tiles.length,
+    };
+  } finally {
+    if (sharedHdrTex) gl.deleteTexture(sharedHdrTex);
+  }
+}
+
 function defaultPairKey(
   fileA: { name: string; bytes: Uint8Array },
   fileB: { name: string; bytes: Uint8Array },
@@ -1310,7 +1971,7 @@ export async function bakeUltraHdrNative(
     opts.pairKey ??
     (fileA && fileB ? defaultPairKey(fileA, fileB) : cachedPair?.pairKey);
   if (!pairKey) {
-    throw new Error("Missing input JPEG files.");
+    throw new Error("Missing input files.");
   }
 
   let pair: ParsedPair;
@@ -1321,12 +1982,19 @@ export async function bakeUltraHdrNative(
       throw new Error("Cached input pair expired; please re-select files.");
     }
     dropDecodedCache();
-    pair = parseInputPair(pairKey, fileA, fileB);
+    pair = await parseInputPair(pairKey, fileA, fileB);
     cachedPair = pair;
   }
 
-  log(`Auto-detected HDR input: ${pair.hdrName} (native GPU pipeline)`);
-  log(`HDR ICC gamut: ${gamutLabel(pair.hdrGamut)}`);
+  if (pair.kind === "external") {
+    log(
+      `Auto-detected HDR input: ${pair.hdrName} (${externalHdrBadge(pair.hdrContainer, pair.hdrTransfer)}, native GPU pipeline)`,
+    );
+    log(`HDR gamut: ${gamutLabel(pair.hdrGamut)}`);
+  } else {
+    log(`Auto-detected HDR input: ${pair.hdrName} (native GPU pipeline)`);
+    log(`HDR ICC gamut: ${gamutLabel(pair.hdrGamut)}`);
+  }
   log(`SDR ICC gamut: ${gamutLabel(pair.sdrGamut)}`);
 
   const scale = Math.max(1, Math.floor(opts.scale));
@@ -1347,6 +2015,7 @@ export async function bakeUltraHdrNative(
 
   let minLog2: number;
   let maxLog2: number;
+  let srcTargetPeak: number;
   let outputCanvas: OffscreenCanvas;
   let decodeMs = 0;
   let gpuMs = 0;
@@ -1355,10 +2024,11 @@ export async function bakeUltraHdrNative(
   if (canReuseCanvas && cachedCanvasRender) {
     minLog2 = cachedCanvasRender.minLog2;
     maxLog2 = cachedCanvasRender.maxLog2;
+    srcTargetPeak = cachedCanvasRender.srcTargetPeak;
     outputCanvas = cachedCanvasRender.outputCanvas;
     cacheTag = " [reused GainMap canvas]";
   } else {
-    // 3. Get or await pre-decoded ImageBitmaps at target (gmW x gmH)
+    // 3. Get or await pre-decoded inputs at target (gmW x gmH)
     const tDec0 = performance.now();
     const { entry, cacheHit } = getOrStartDecode(pair, scale);
     const decoded = await entry.promise;
@@ -1367,6 +2037,11 @@ export async function bakeUltraHdrNative(
     if (cacheHit) {
       cacheTag = " [cached decode]";
     }
+
+    srcTargetPeak =
+      pair.kind === "external"
+        ? (decoded as DecodedExternalHdrData).measuredPeakNits
+        : Math.pow(2, pair.hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS;
 
     // Acquire persistent WebGL2 context (probe small first so we can query MAX_TEXTURE_SIZE safely)
     const probeState = getOrCreateGlState(
@@ -1388,13 +2063,22 @@ export async function bakeUltraHdrNative(
 
     const tGpu0 = performance.now();
     if (needsTiling) {
-      const tiled = await renderTiledGainMap(
-        probeState,
-        pair,
-        decoded,
-        opts.multichannel,
-        tileSize,
-      );
+      const tiled =
+        pair.kind === "external" && decoded.kind === "external"
+          ? await renderTiledDirectGainMap(
+              probeState,
+              pair,
+              decoded,
+              opts.multichannel,
+              tileSize,
+            )
+          : await renderTiledGainMap(
+              probeState,
+              pair as ParsedGainMapPair,
+              decoded as DecodedGainMapBitmaps,
+              opts.multichannel,
+              tileSize,
+            );
       minLog2 = tiled.minLog2;
       maxLog2 = tiled.maxLog2;
       outputCanvas = tiled.outputCanvas;
@@ -1409,8 +2093,7 @@ export async function bakeUltraHdrNative(
         gmH,
         minLog2,
         maxLog2,
-        srcTargetPeak:
-          Math.pow(2, pair.hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS,
+        srcTargetPeak,
         outputCanvas,
         usesGlCanvas: false,
       };
@@ -1425,13 +2108,6 @@ export async function bakeUltraHdrNative(
 
       const textures: WebGLTexture[] = [];
       try {
-        const gmExact =
-          decoded.hdrGmBmp.width === gmW && decoded.hdrGmBmp.height === gmH;
-        const hdrBaseTex = uploadBitmapTexture(gl, decoded.hdrBaseBmp, false);
-        const hdrGmTex = uploadBitmapTexture(gl, decoded.hdrGmBmp, !gmExact);
-        const sdrBaseTex = uploadBitmapTexture(gl, decoded.sdrBaseBmp, false);
-        textures.push(hdrBaseTex, hdrGmTex, sdrBaseTex);
-
         gl.bindVertexArray(state.vao);
 
         const gainTex = createFloatTexture(gl, gmW, gmH, floatInternalFormat);
@@ -1459,32 +2135,121 @@ export async function bakeUltraHdrNative(
           throw new NativeBakeUnsupportedError("Float FBO incomplete");
         }
 
-        gl.viewport(0, 0, gmW, gmH);
-        gl.useProgram(state.prog1);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, hdrBaseTex);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, hdrGmTex);
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, sdrBaseTex);
+        if (pair.kind === "external" && decoded.kind === "external") {
+          let hdrTex: WebGLTexture;
+          let hdrExact: boolean;
+          if (decoded.hdrWidth === gmW && decoded.hdrHeight === gmH) {
+            hdrTex = uploadHalfFloatTexture(
+              gl,
+              gmW,
+              gmH,
+              decoded.hdrRgbaF16,
+              false,
+            );
+            hdrExact = true;
+          } else if (
+            decoded.hdrWidth <= state.maxTexSize &&
+            decoded.hdrHeight <= state.maxTexSize
+          ) {
+            hdrTex = uploadHalfFloatTexture(
+              gl,
+              decoded.hdrWidth,
+              decoded.hdrHeight,
+              decoded.hdrRgbaF16,
+              state.hasHalfFloatLinear,
+            );
+            hdrExact = false;
+          } else {
+            const downscaled = extractHdrTileF16(
+              decoded.hdrRgbaF16,
+              decoded.hdrWidth,
+              decoded.hdrHeight,
+              gmW,
+              gmH,
+              0,
+              0,
+              gmW,
+              gmH,
+            );
+            hdrTex = uploadHalfFloatTexture(gl, gmW, gmH, downscaled, false);
+            hdrExact = true;
+          }
+          const sdrBaseTex = uploadBitmapTexture(gl, decoded.sdrBaseBmp, false);
+          textures.push(hdrTex, sdrBaseTex);
 
-        bindGainUniforms(
-          gl,
-          state.u1,
-          pair,
-          gmW,
-          gmH,
-          0,
-          0,
-          gmExact,
-          opts.multichannel,
-        );
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
+          gl.viewport(0, 0, gmW, gmH);
+          gl.useProgram(state.progDirect1);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, hdrTex);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, sdrBaseTex);
 
-        // Free input textures immediately before reduction
-        gl.deleteTexture(hdrBaseTex);
-        gl.deleteTexture(hdrGmTex);
-        gl.deleteTexture(sdrBaseTex);
+          bindDirectGainUniforms(
+            gl,
+            state.uDirect1,
+            pair,
+            gmW,
+            gmH,
+            0,
+            0,
+            hdrExact,
+            opts.multichannel,
+          );
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+          // Free input textures immediately before reduction
+          gl.deleteTexture(hdrTex);
+          gl.deleteTexture(sdrBaseTex);
+        } else {
+          const gmPair = pair as ParsedGainMapPair;
+          const gmDecoded = decoded as DecodedGainMapBitmaps;
+          const gmExact =
+            gmDecoded.hdrGmBmp.width === gmW &&
+            gmDecoded.hdrGmBmp.height === gmH;
+          const hdrBaseTex = uploadBitmapTexture(
+            gl,
+            gmDecoded.hdrBaseBmp,
+            false,
+          );
+          const hdrGmTex = uploadBitmapTexture(
+            gl,
+            gmDecoded.hdrGmBmp,
+            !gmExact,
+          );
+          const sdrBaseTex = uploadBitmapTexture(
+            gl,
+            gmDecoded.sdrBaseBmp,
+            false,
+          );
+          textures.push(hdrBaseTex, hdrGmTex, sdrBaseTex);
+
+          gl.viewport(0, 0, gmW, gmH);
+          gl.useProgram(state.prog1);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, hdrBaseTex);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, hdrGmTex);
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, sdrBaseTex);
+
+          bindGainUniforms(
+            gl,
+            state.u1,
+            gmPair,
+            gmW,
+            gmH,
+            0,
+            0,
+            gmExact,
+            opts.multichannel,
+          );
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+          // Free input textures immediately before reduction
+          gl.deleteTexture(hdrBaseTex);
+          gl.deleteTexture(hdrGmTex);
+          gl.deleteTexture(sdrBaseTex);
+        }
 
         const raw = reduceMinMaxOnGpu(
           state,
@@ -1519,8 +2284,7 @@ export async function bakeUltraHdrNative(
           gmH,
           minLog2,
           maxLog2,
-          srcTargetPeak:
-            Math.pow(2, pair.hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS,
+          srcTargetPeak,
           outputCanvas,
           usesGlCanvas: true,
         };
@@ -1542,8 +2306,6 @@ export async function bakeUltraHdrNative(
   const tEnc1 = performance.now();
 
   // 9. Losslessly mux original SDR JPEG + GainMap JPEG + ISO 21496-1 + XMP + MPF
-  const srcTargetPeak =
-    Math.pow(2, pair.hdr.metadata.hdrCapacityMax) * SDR_WHITE_NITS;
   const targetPeak =
     opts.targetPeak && opts.targetPeak > 0
       ? opts.targetPeak
@@ -1552,9 +2314,13 @@ export async function bakeUltraHdrNative(
         : 1600.0;
   const hdrCapacityMax = Math.max(0, Math.log2(targetPeak / SDR_WHITE_NITS));
 
-  log(
-    `Source gain map target peak: ${srcTargetPeak.toFixed(1)} nits (hdr_capacity_max=${Math.pow(2, pair.hdr.metadata.hdrCapacityMax).toFixed(3)})`,
-  );
+  if (pair.kind === "external") {
+    log(`Measured HDR peak brightness: ${srcTargetPeak.toFixed(1)} nits`);
+  } else {
+    log(
+      `Source gain map target peak: ${srcTargetPeak.toFixed(1)} nits (hdr_capacity_max=${Math.pow(2, pair.hdr.metadata.hdrCapacityMax).toFixed(3)})`,
+    );
+  }
   log(`Using target peak brightness: ${targetPeak.toFixed(1)} nits`);
 
   const outMeta: GainMapMetadata = {

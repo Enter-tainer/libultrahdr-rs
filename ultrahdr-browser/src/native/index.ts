@@ -8,6 +8,16 @@ export {
 } from "./webglBake";
 export { buildMotionPhotoNative } from "./motion";
 export {
+  detectExternalHdrContainer,
+  externalHdrBadge,
+  probeExternalHdr,
+  decodeExternalHdrF16,
+  type ExternalHdrContainer,
+  type ExternalHdrTransfer,
+  type ProbedExternalHdr,
+  type DecodedExternalHdrF16,
+} from "./hdrWasm";
+export {
   parseUltraHdrJpeg,
   parseJpegImage,
   parseIso21496Metadata,
@@ -17,6 +27,7 @@ export {
   inspectJpegHeaderQuick,
   extractOriginalDocumentIdFromXmp,
   gamutLabel,
+  type ColorGamut,
   type JpegSummary,
   type QuickJpegInfo,
 } from "./jpeg";

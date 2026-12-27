@@ -4,3 +4,4 @@ dist
 .DS_Store
 public/ultrahdr-bake.wasm
 .cache
+hdr-wasm/target

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "wasm:copy": "mkdir -p public && cp ../target/wasm32-wasip1/release/ultrahdr-bake.wasm public/ultrahdr-bake.wasm",
+    "wasm:hdr": "cd hdr-wasm && wasm-pack build --target web --release --out-dir ../src/native/hdr-wasm-pkg",
     "dev": "pnpm wasm:copy && vite",
     "build": "pnpm wasm:copy && vite build",
     "preview": "vite preview",

@@ -1,4 +1,9 @@
-import { inspectJpegHeaderQuick, type QuickJpegInfo } from "../native";
+import {
+  detectExternalHdrContainer,
+  inspectJpegHeaderQuick,
+  probeExternalHdr,
+  type QuickJpegInfo,
+} from "../native";
 
 // Minimal File System Access API types (no external @types dependency needed).
 export interface FsPermissionDescriptor {
@@ -129,6 +134,15 @@ export function isJpegName(name: string): boolean {
   return lower.endsWith(".jpg") || lower.endsWith(".jpeg");
 }
 
+export function isExternalHdrName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".png") || lower.endsWith(".jxl");
+}
+
+export function isSupportedBatchImageName(name: string): boolean {
+  return isJpegName(name) || isExternalHdrName(name);
+}
+
 function splitStemExt(name: string): { stem: string; ext: string } {
   const dot = name.lastIndexOf(".");
   if (dot > 0 && dot < name.length - 1) {
@@ -152,18 +166,60 @@ export function computeOutputFileName(sdrName: string): string {
   return `${stem}-merge${outExt}`;
 }
 
+const STEM_STRIP_SUFFIXES = [
+  "-hdr-2",
+  "_hdr_2",
+  "-hdr",
+  "_hdr",
+  "-pq",
+  "_pq",
+  "-hlg",
+  "_hlg",
+  "-linear",
+  "_linear",
+  "-sdr",
+  "_sdr",
+  "-2",
+];
+
 export function normalizeStemFallback(name: string): string {
-  const lower = splitStemExt(name).stem.toLowerCase();
-  for (const suffix of ["-hdr-2", "-hdr", "-sdr", "-2"]) {
-    if (lower.endsWith(suffix) && lower.length > suffix.length) {
-      return lower.slice(0, lower.length - suffix.length);
+  let stem = splitStemExt(name).stem.toLowerCase();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const suffix of STEM_STRIP_SUFFIXES) {
+      if (stem.endsWith(suffix) && stem.length > suffix.length) {
+        stem = stem.slice(0, stem.length - suffix.length);
+        changed = true;
+        break;
+      }
     }
   }
-  return lower;
+  return stem;
 }
 
 async function inspectFileFast(file: File): Promise<QuickJpegInfo | null> {
   try {
+    if (isExternalHdrName(file.name)) {
+      const full = new Uint8Array(await file.arrayBuffer());
+      if (!detectExternalHdrContainer(full)) return null;
+      const probed = await probeExternalHdr(full);
+      return {
+        width: probed.width,
+        height: probed.height,
+        fileSize: file.size,
+        subsampling: `${probed.bitDepth}-bit`,
+        gamut: probed.gamut,
+        hasGainMap: false,
+        isHdr: probed.isHdr,
+        hdrContainer: probed.container,
+        hdrTransfer: probed.transfer,
+        bitDepth: probed.bitDepth,
+        nominalPeakNits: probed.nominalPeakNits,
+        originalDocumentId: probed.originalDocumentId,
+      };
+    }
+
     const sliceEnd = Math.min(file.size, HEADER_PREFIX_BYTES);
     const prefix = new Uint8Array(await file.slice(0, sliceEnd).arrayBuffer());
     const quick = inspectJpegHeaderQuick(prefix, file.size);
@@ -198,6 +254,14 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+function isHdrEntry(entry: BatchImageEntry): boolean {
+  return Boolean(entry.info.isHdr ?? entry.info.hasGainMap);
+}
+
+function isSdrJpegEntry(entry: BatchImageEntry): boolean {
+  return !isHdrEntry(entry) && !entry.info.hdrContainer;
+}
+
 function pairEntries(
   valid: BatchImageEntry[],
   existingOutputNames: Set<string>,
@@ -221,8 +285,8 @@ function pairEntries(
   }
 
   for (const indices of byDocId.values()) {
-    const sdrs = indices.filter((i) => !valid[i].info.hasGainMap);
-    const hdrs = indices.filter((i) => valid[i].info.hasGainMap);
+    const sdrs = indices.filter((i) => isSdrJpegEntry(valid[i]));
+    const hdrs = indices.filter((i) => isHdrEntry(valid[i]));
     if (sdrs.length === 1 && hdrs.length === 1) {
       const si = sdrs[0];
       const hi = hdrs[0];
@@ -256,8 +320,8 @@ function pairEntries(
   }
 
   for (const indices of byStem.values()) {
-    const sdrs = indices.filter((i) => !used[i] && !valid[i].info.hasGainMap);
-    const hdrs = indices.filter((i) => !used[i] && valid[i].info.hasGainMap);
+    const sdrs = indices.filter((i) => !used[i] && isSdrJpegEntry(valid[i]));
+    const hdrs = indices.filter((i) => !used[i] && isHdrEntry(valid[i]));
     if (sdrs.length === 1 && hdrs.length === 1) {
       const si = sdrs[0];
       const hi = hdrs[0];
@@ -310,7 +374,7 @@ export async function scanDirectoryHandle(
   for await (const entry of dirHandle.values()) {
     if (entry.kind !== "file") continue;
     sameDirExisting.add(entry.name.toLowerCase());
-    if (!isJpegName(entry.name)) continue;
+    if (!isSupportedBatchImageName(entry.name)) continue;
     if (isExportedOutputName(entry.name)) {
       ignoredOutputsCount++;
     } else {
@@ -393,7 +457,7 @@ export async function scanFallbackFileList(
 
   for (const file of topLevelFiles) {
     existingNames.add(file.name.toLowerCase());
-    if (!isJpegName(file.name)) continue;
+    if (!isSupportedBatchImageName(file.name)) continue;
     if (isExportedOutputName(file.name)) {
       ignoredOutputsCount++;
     } else {
