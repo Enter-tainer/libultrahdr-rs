@@ -13,6 +13,9 @@ struct PreviewParams {
     mat_hdr1: vec4<f32>,
     mat_hdr2: vec4<f32>,
     flags: vec4<u32>,
+    // x = current EDR headroom, y = 1 when the surface uses display-referred
+    // EDR mapping (macOS ExtendedSrgbLinear) instead of Windows scRGB.
+    edr: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: PreviewParams;
@@ -86,6 +89,23 @@ fn shoulder(rgb: vec3<f32>) -> vec3<f32> {
     return select(compressed, x, x <= vec3<f32>(knee));
 }
 
+// Apple EDR display-referred tone mapping: keep 1.0 (SDR white) fixed and
+// smoothly compress values above 1.0 into [1.0, current EDR headroom].
+fn edr_map(rgb: vec3<f32>, headroom: f32) -> vec3<f32> {
+    let x = max(rgb, vec3<f32>(0.0));
+    if (headroom <= 1.0001) {
+        return shoulder(x);
+    }
+    let m = max(x.r, max(x.g, x.b));
+    if (m <= 1.0) {
+        return x;
+    }
+    let range = headroom - 1.0;
+    let u = m - 1.0;
+    let mapped_m = 1.0 + range * u / (u + range);
+    return x * (mapped_m / m);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let viewport_aspect = params.dims.z;
@@ -157,6 +177,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    if (is_hdr_surface && params.edr.y > 0.5) {
+        return vec4<f32>(edr_map(rgb, params.edr.x), 1.0);
+    }
     if (is_hdr_surface) {
         return vec4<f32>(rgb * sdr_white_scale, 1.0);
     }
