@@ -5,6 +5,7 @@ Native desktop batch UltraHDR Darkroom Studio built with [`gpui-kit`](https://gi
 ## Features
 - **True Windows HDR preview (`wgpu 31` + DX12 scRGB)**: Embeds a borderless `Rgba16Float` + `ExtendedSrgbLinear` child viewport inside the GPUI window, querying per-monitor HDR status and SDR white level via `DisplayConfig` (falls back gracefully to sRGB on SDR displays).
 - **Instant preview modes on the same photo**: Switch between **HDR**, **SDR**, **Split Compare** (drag divider), and **GainMap**, plus toggle between source HDR and baked output (`Space` toggles HDR/SDR, `H`/`S`/`C`/`G` switch modes, `Up`/`Down` navigate the queue).
+- **macOS SDR fallback preview**: When the native HDR viewport is unavailable, the app decodes the pair on the CPU, tone-maps direct HDR PNG/JXL previews for SDR output, renders the synthesized gain map, overlays SDR/HDR split compare, and supports drag/touch scrolling in the right settings pane.
 - **Chinese Darkroom 3-column UI**: Photo queue (left), true HDR preview stage (center), presets/options/details (right).
 - **Drag & drop & auto-pairing**: Drop entire Lightroom export folders or JPEG files; pairs HDR + SDR via XMP `OriginalDocumentID` (with stem fallback stripping `-2` / `-hdr` / `-sdr`).
 - **Skips existing exports**: Ignores `*-merge.jpg` / `*-motion.jpg` during scanning and skips already-exported pairs by default (can be toggled globally or overridden per photo).

@@ -6442,6 +6442,7 @@ dependencies = [
  "gpui-kit",
  "jpeg-encoder",
  "memchr",
+ "png",
  "pollster 0.4.0",
  "raw-window-handle",
  "rayon",
