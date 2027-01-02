@@ -668,7 +668,7 @@ impl StudioApp {
             hdr_enabled: false,
             bits_per_channel: 8,
             sdr_white_nits: 80.0,
-            edr_headroom: 0.0,
+            edr_headroom: None,
         };
         let viewport: ViewportSlot = Rc::new(RefCell::new(None));
         // Optional escape hatch for testing/forcing the portable SDR fallback.
@@ -739,6 +739,35 @@ impl StudioApp {
             status_banner: "将导出的文件夹或 JPEG / PNG / JXL 拖入窗口开始工作。".into(),
             temp_files: Vec::new(),
         };
+
+        #[cfg(target_os = "macos")]
+        if app.viewport.borrow().is_some() {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let keep_going = this.update(cx, |app, cx| {
+                        let info = {
+                            let mut slot = app.viewport.borrow_mut();
+                            let Some(vp) = slot.as_mut() else {
+                                return false;
+                            };
+                            vp.refresh_display_info()
+                        };
+                        if info != app.display_info.get() {
+                            app.display_info.set(info);
+                            cx.notify();
+                        }
+                        true
+                    });
+                    if !matches!(keep_going, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         if !initial_paths.is_empty() {
             app.add_inputs(initial_paths, cx);
@@ -1429,15 +1458,20 @@ impl StudioApp {
         let gpu_label = self.gpu_label.clone();
 
         let engine_badge = icon_badge(LucideIcon::Cpu, gpu_label, rgb(0x93C5FD), rgb(0x172033));
-        let display_badge = if info.edr_headroom > 1.001 {
-            icon_badge(
+        let display_badge = match info.edr_headroom {
+            Some(headroom) if headroom > 1.001 => icon_badge(
                 LucideIcon::Sun,
-                format!("HDR EDR {:.2}×", info.edr_headroom),
+                format!("HDR EDR {:.2}×", headroom),
                 rgb(COL_AMBER),
                 rgb(0x2B200B),
-            )
-        } else if info.hdr_enabled {
-            icon_badge(
+            ),
+            Some(_) => icon_badge(
+                LucideIcon::Sun,
+                "EDR 无余量 (1.00×)",
+                rgb(COL_MUTED),
+                rgb(COL_CARD),
+            ),
+            None if info.hdr_enabled => icon_badge(
                 LucideIcon::Sun,
                 format!(
                     "HDR {}-bit 实景 · 白点 {:.0} nit",
@@ -1445,9 +1479,8 @@ impl StudioApp {
                 ),
                 rgb(COL_AMBER),
                 rgb(0x2B200B),
-            )
-        } else {
-            icon_badge(LucideIcon::Sun, "SDR 显示器", rgb(COL_MUTED), rgb(COL_CARD))
+            ),
+            None => icon_badge(LucideIcon::Sun, "SDR 显示器", rgb(COL_MUTED), rgb(COL_CARD)),
         };
 
         let has_roots = !self.input_roots.is_empty();
@@ -2325,11 +2358,14 @@ impl StudioApp {
                 PreviewMode::Hdr => {
                     if !has_viewport {
                         "SDR 色调映射预览".to_string()
-                    } else if surface_is_hdr && info.hdr_enabled {
-                        if cfg!(target_os = "macos") {
-                            format!("EDR 16-bit 浮点真 HDR · {:.2}× 余量", info.edr_headroom)
-                        } else {
-                            "scRGB 16-bit 浮点真 HDR".to_string()
+                    } else if surface_is_hdr {
+                        match info.edr_headroom {
+                            Some(headroom) if headroom > 1.001 => {
+                                format!("EDR 16-bit 浮点真 HDR · {:.2}× 余量", headroom)
+                            }
+                            Some(_) => "EDR 无余量 · SDR 映射预览".to_string(),
+                            None if info.hdr_enabled => "scRGB 16-bit 浮点真 HDR".to_string(),
+                            None => "SDR 基准预览".to_string(),
                         }
                     } else {
                         "SDR 基准预览".to_string()
