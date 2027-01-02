@@ -1,7 +1,6 @@
 //! GPUI Kit desktop UI for the Chinese "UltraHDR 暗房" studio.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -16,15 +15,14 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Disableable, Icon, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+#[cfg(windows)]
 use raw_window_handle::RawWindowHandle;
 
-use crate::baker::{
-    BakeConfig, BakeOutcome, bake_pair_with_gpu, copy_output_preview_temp,
-    extract_gainmap_preview_temp,
-};
+use crate::baker::{BakeConfig, BakeOutcome, bake_pair_with_gpu};
 use crate::gpu::GpuContext;
 use crate::hdr_viewport::{
-    DisplayHdrInfo, HdrViewport, PreviewMode, decode_preview_pair, query_window_display_hdr,
+    DecodedPreview, DisplayHdrInfo, FallbackPreviewFiles, HdrViewport, PreviewMode,
+    decode_preview_pair, query_window_display_hdr, write_fallback_preview,
 };
 use crate::scanner::{DetectedPair, ScanReport, compute_output_path, scan_inputs};
 
@@ -64,16 +62,27 @@ struct PairRow {
     pair: DetectedPair,
     selected: bool,
     status: RowStatus,
-    /// Generation-tagged temp copy of the output JPEG after a re-bake so GPUI's
-    /// path-keyed image cache never shows stale pixels in fallback previews.
-    output_preview_temp: Option<PathBuf>,
 }
 
 enum BatchEvent {
     Started(usize),
-    Done(usize, BakeOutcome, Option<PathBuf>),
+    Done(usize, BakeOutcome),
     Failed(usize, String),
     Finished { cancelled: bool },
+}
+
+enum PreviewLoadResult {
+    Native(DecodedPreview),
+    Fallback(FallbackPreviewFiles),
+}
+
+#[derive(Clone, Copy)]
+struct SettingsDrag {
+    start_y: Pixels,
+    start_x: Pixels,
+    start_offset_x: Pixels,
+    start_offset_y: Pixels,
+    moved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -425,9 +434,9 @@ pub struct StudioApp {
     preview_req_id: u64,
     preview_loading: bool,
     preview_error: Option<String>,
-    preview_gm_cache: HashMap<PathBuf, PathBuf>,
-    preview_gm_loading: HashSet<PathBuf>,
-    preview_gm_errors: HashMap<PathBuf, String>,
+    fallback_preview: Option<FallbackPreviewFiles>,
+    settings_scroll: ScrollHandle,
+    settings_drag: Rc<Cell<Option<SettingsDrag>>>,
     ignored_outputs_count: usize,
     unpaired_files: Vec<PathBuf>,
     invalid_files: Vec<PathBuf>,
@@ -481,32 +490,91 @@ fn state_file_path() -> Option<PathBuf> {
     }
 }
 
-fn load_saved_session() -> (Vec<PathBuf>, Option<PathBuf>) {
+struct SavedSession {
+    inputs: Vec<PathBuf>,
+    output_dir: Option<PathBuf>,
+    config: BakeConfig,
+    skip_existing: bool,
+    use_gpu_bake: bool,
+}
+
+impl Default for SavedSession {
+    fn default() -> Self {
+        Self {
+            inputs: Vec::new(),
+            output_dir: None,
+            config: BakeConfig::default(),
+            skip_existing: true,
+            use_gpu_bake: false,
+        }
+    }
+}
+
+fn load_saved_session() -> SavedSession {
+    let mut session = SavedSession::default();
     let Some(path) = state_file_path() else {
-        return (Vec::new(), None);
+        return session;
     };
     let Ok(content) = fs::read_to_string(path) else {
-        return (Vec::new(), None);
+        return session;
     };
-    let mut inputs = Vec::new();
-    let mut output_dir = None;
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("OUT:") {
             let p = PathBuf::from(rest.trim());
             if p.is_dir() {
-                output_dir = Some(p);
+                session.output_dir = Some(p);
             }
         } else if let Some(rest) = line.strip_prefix("IN:") {
             let p = PathBuf::from(rest.trim());
             if p.exists() {
-                inputs.push(p);
+                session.inputs.push(p);
             }
+        } else if let Some(rest) = line.strip_prefix("CFG_GAINMAP_QUALITY:") {
+            if let Ok(v) = rest.trim().parse::<u8>()
+                && (1..=100).contains(&v)
+            {
+                session.config.gainmap_quality = v;
+            }
+        } else if let Some(rest) = line.strip_prefix("CFG_SCALE:") {
+            if let Ok(v) = rest.trim().parse::<u32>()
+                && matches!(v, 1 | 2 | 4)
+            {
+                session.config.scale = v;
+            }
+        } else if let Some(rest) = line.strip_prefix("CFG_MULTICHANNEL:") {
+            if let Ok(v) = rest.trim().parse::<bool>() {
+                session.config.multichannel = v;
+            }
+        } else if let Some(rest) = line.strip_prefix("CFG_TARGET_PEAK_NITS:") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                session.config.target_peak_nits = None;
+            } else if let Ok(v) = trimmed.parse::<f32>()
+                && v.is_finite()
+                && v > 0.0
+            {
+                session.config.target_peak_nits = Some(v);
+            }
+        } else if let Some(rest) = line.strip_prefix("CFG_SKIP_EXISTING:") {
+            if let Ok(v) = rest.trim().parse::<bool>() {
+                session.skip_existing = v;
+            }
+        } else if let Some(rest) = line.strip_prefix("CFG_USE_GPU:")
+            && let Ok(v) = rest.trim().parse::<bool>()
+        {
+            session.use_gpu_bake = v;
         }
     }
-    (inputs, output_dir)
+    session
 }
 
-fn save_session(inputs: &[PathBuf], output_dir: Option<&Path>) {
+fn save_session(
+    inputs: &[PathBuf],
+    output_dir: Option<&Path>,
+    config: &BakeConfig,
+    skip_existing: bool,
+    use_gpu_bake: bool,
+) {
     let Some(path) = state_file_path() else {
         return;
     };
@@ -524,6 +592,18 @@ fn save_session(inputs: &[PathBuf], output_dir: Option<&Path>) {
         buf.push_str(&p.to_string_lossy());
         buf.push('\n');
     }
+    buf.push_str(&format!("CFG_GAINMAP_QUALITY:{}\n", config.gainmap_quality));
+    buf.push_str(&format!("CFG_SCALE:{}\n", config.scale));
+    buf.push_str(&format!("CFG_MULTICHANNEL:{}\n", config.multichannel));
+    buf.push_str(&format!(
+        "CFG_TARGET_PEAK_NITS:{}\n",
+        config
+            .target_peak_nits
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    ));
+    buf.push_str(&format!("CFG_SKIP_EXISTING:{skip_existing}\n"));
+    buf.push_str(&format!("CFG_USE_GPU:{use_gpu_bake}\n"));
     let _ = fs::write(path, buf);
 }
 
@@ -589,7 +669,6 @@ impl StudioApp {
             None => "CPU · Rayon".to_string(),
         };
 
-        let parent_hwnd = window_raw_hwnd(window);
         let mut initial_display = DisplayHdrInfo {
             hdr_supported: false,
             hdr_enabled: false,
@@ -597,7 +676,9 @@ impl StudioApp {
             sdr_white_nits: 80.0,
         };
         let viewport: ViewportSlot = Rc::new(RefCell::new(None));
-        if let Some(parent) = parent_hwnd {
+        // Optional escape hatch for testing/forcing the portable SDR fallback.
+        let force_sdr_fallback = std::env::var_os("ULTRAHDR_FORCE_SDR_FALLBACK").is_some();
+        if !force_sdr_fallback && let Some(parent) = window_raw_hwnd(window) {
             apply_window_icon(parent);
             initial_display = query_window_display_hdr(parent);
             if let Some(g) = gpu.clone()
@@ -607,14 +688,20 @@ impl StudioApp {
             }
         }
 
-        let (saved_inputs, saved_output_dir) = load_saved_session();
+        let SavedSession {
+            inputs: saved_inputs,
+            output_dir: saved_output_dir,
+            config: saved_config,
+            skip_existing: saved_skip_existing,
+            use_gpu_bake: saved_use_gpu_bake,
+        } = load_saved_session();
 
         let mut app = Self {
             input_roots: Vec::new(),
             output_dir: saved_output_dir,
-            config: BakeConfig::default(),
-            skip_existing: true,
-            use_gpu_bake: false,
+            config: saved_config,
+            skip_existing: saved_skip_existing,
+            use_gpu_bake: saved_use_gpu_bake,
             rows: Vec::new(),
             selected_index: None,
             mode: PreviewMode::Hdr,
@@ -630,9 +717,9 @@ impl StudioApp {
             preview_req_id: 0,
             preview_loading: false,
             preview_error: None,
-            preview_gm_cache: HashMap::new(),
-            preview_gm_loading: HashSet::new(),
-            preview_gm_errors: HashMap::new(),
+            fallback_preview: None,
+            settings_scroll: ScrollHandle::new(),
+            settings_drag: Rc::new(Cell::new(None)),
             ignored_outputs_count: 0,
             unpaired_files: Vec::new(),
             invalid_files: Vec::new(),
@@ -654,11 +741,21 @@ impl StudioApp {
     }
 
     fn persist_session(&self) {
-        save_session(&self.input_roots, self.output_dir.as_deref());
+        save_session(
+            &self.input_roots,
+            self.output_dir.as_deref(),
+            &self.config,
+            self.skip_existing,
+            self.use_gpu_bake,
+        );
     }
 
     fn has_selection(&self) -> bool {
         self.selected_index.is_some_and(|idx| idx < self.rows.len())
+    }
+
+    fn settings_drag_was_moved(&self) -> bool {
+        self.settings_drag.get().is_some_and(|drag| drag.moved)
     }
 
     fn cleanup_temp_file(&mut self, path: &Path) {
@@ -667,20 +764,19 @@ impl StudioApp {
     }
 
     fn clear_preview_cache(&mut self) {
-        self.preview_gm_cache.clear();
-        self.preview_gm_loading.clear();
-        self.preview_gm_errors.clear();
+        self.fallback_preview = None;
         let files = std::mem::take(&mut self.temp_files);
         for path in files {
             let _ = fs::remove_file(path);
         }
     }
 
-    fn invalidate_output_previews(&mut self, out_path: &Path) {
-        if let Some(old_gm) = self.preview_gm_cache.remove(out_path) {
-            self.cleanup_temp_file(&old_gm);
+    fn clear_fallback_preview(&mut self) {
+        if let Some(prev) = self.fallback_preview.take() {
+            for path in [&prev.sdr_path, &prev.hdr_path, &prev.gainmap_path] {
+                self.cleanup_temp_file(path);
+            }
         }
-        self.preview_gm_errors.remove(out_path);
     }
 
     fn add_inputs(&mut self, new_paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -758,7 +854,6 @@ impl StudioApp {
                         RowStatus::Ready
                     },
                     pair,
-                    output_preview_temp: None,
                 }
             })
             .collect();
@@ -873,11 +968,7 @@ impl StudioApp {
         self.persist_session();
         let out_dir = self.output_dir.clone();
         let skip = self.skip_existing;
-        let mut old_temps = Vec::new();
         for row in &mut self.rows {
-            if let Some(old_temp) = row.output_preview_temp.take() {
-                old_temps.push(old_temp);
-            }
             let new_out = compute_output_path(&row.pair.sdr.path, out_dir.as_deref());
             let exists = new_out.exists();
             row.pair.output_path = new_out;
@@ -891,9 +982,6 @@ impl StudioApp {
                 };
                 row.selected = !is_skipped;
             }
-        }
-        for old_temp in old_temps {
-            self.cleanup_temp_file(&old_temp);
         }
         let skipped = self.rows.iter().filter(|r| r.pair.already_exported).count();
         let selected = self.rows.iter().filter(|r| r.selected).count();
@@ -919,6 +1007,7 @@ impl StudioApp {
             return;
         }
         self.skip_existing = skip;
+        self.persist_session();
         for row in &mut self.rows {
             if matches!(row.status, RowStatus::Ready | RowStatus::Skipped)
                 && row.pair.already_exported
@@ -1012,6 +1101,7 @@ impl StudioApp {
     fn request_preview_load(&mut self, cx: &mut Context<Self>) {
         self.preview_req_id = self.preview_req_id.wrapping_add(1);
         let req_id = self.preview_req_id;
+        self.clear_fallback_preview();
         let Some(idx) = self.selected_index.filter(|&i| i < self.rows.len()) else {
             self.preview_loading = false;
             self.preview_error = None;
@@ -1029,68 +1119,53 @@ impl StudioApp {
         };
 
         let has_viewport = self.viewport.borrow().is_some();
-        if !has_viewport {
-            self.preview_loading = false;
-            self.preview_error = None;
-            return;
-        }
-
         self.preview_loading = true;
         self.preview_error = None;
-        let task = cx
-            .background_executor()
-            .spawn(async move { decode_preview_pair(&sdr_path, &uhdr_path) });
+        let task = cx.background_executor().spawn(async move {
+            let decoded = decode_preview_pair(&sdr_path, &uhdr_path)?;
+            if has_viewport {
+                Ok::<_, anyhow::Error>(PreviewLoadResult::Native(decoded))
+            } else {
+                Ok(PreviewLoadResult::Fallback(write_fallback_preview(
+                    &decoded,
+                )?))
+            }
+        });
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
-                if app.preview_req_id != req_id {
-                    return;
-                }
-                app.preview_loading = false;
                 match result {
-                    Ok(decoded) => {
+                    Ok(PreviewLoadResult::Native(decoded)) => {
+                        if app.preview_req_id != req_id {
+                            return;
+                        }
+                        app.preview_loading = false;
+                        app.preview_error = None;
                         if let Some(vp) = app.viewport.borrow_mut().as_mut() {
                             vp.upload_preview(&decoded);
                         }
-                        app.preview_error = None;
                     }
-                    Err(err) => {
-                        app.preview_error = Some(format!("{err:#}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn ensure_gainmap_preview(&mut self, uhdr_path: PathBuf, cx: &mut Context<Self>) {
-        if self.preview_gm_cache.contains_key(&uhdr_path)
-            || self.preview_gm_loading.contains(&uhdr_path)
-            || self.preview_gm_errors.contains_key(&uhdr_path)
-        {
-            return;
-        }
-        self.preview_gm_loading.insert(uhdr_path.clone());
-        let src = uhdr_path.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { extract_gainmap_preview_temp(&src) });
-
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |app, cx| {
-                app.preview_gm_loading.remove(&uhdr_path);
-                match result {
-                    Ok(temp_path) => {
-                        app.temp_files.push(temp_path.clone());
-                        if let Some(old) = app.preview_gm_cache.insert(uhdr_path, temp_path) {
-                            app.cleanup_temp_file(&old);
+                    Ok(PreviewLoadResult::Fallback(files)) => {
+                        if app.preview_req_id != req_id {
+                            for path in [&files.sdr_path, &files.hdr_path, &files.gainmap_path] {
+                                let _ = fs::remove_file(path);
+                            }
+                            return;
                         }
+                        app.preview_loading = false;
+                        app.preview_error = None;
+                        app.temp_files.push(files.sdr_path.clone());
+                        app.temp_files.push(files.hdr_path.clone());
+                        app.temp_files.push(files.gainmap_path.clone());
+                        app.fallback_preview = Some(files);
                     }
                     Err(err) => {
-                        app.preview_gm_errors.insert(uhdr_path, err.to_string());
+                        if app.preview_req_id != req_id {
+                            return;
+                        }
+                        app.preview_loading = false;
+                        app.preview_error = Some(format!("{err:#}"));
                     }
                 }
                 cx.notify();
@@ -1158,8 +1233,7 @@ impl StudioApp {
                 let _ = tx.send(BatchEvent::Started(idx));
                 match bake_pair_with_gpu(&sdr, &hdr, &out, &cfg, gpu.as_deref()) {
                     Ok(outcome) => {
-                        let preview_copy = copy_output_preview_temp(&outcome.out_path).ok();
-                        let _ = tx.send(BatchEvent::Done(idx, outcome, preview_copy));
+                        let _ = tx.send(BatchEvent::Done(idx, outcome));
                     }
                     Err(err) => {
                         let _ = tx.send(BatchEvent::Failed(idx, format!("{err:#}")));
@@ -1226,23 +1300,12 @@ impl StudioApp {
                     );
                 }
             }
-            BatchEvent::Done(idx, outcome, preview_temp) => {
+            BatchEvent::Done(idx, outcome) => {
                 self.batch_done += 1;
-                let out_path = outcome.out_path.clone();
-                self.invalidate_output_previews(&out_path);
-                let mut old_temp = None;
                 if let Some(row) = self.rows.get_mut(idx) {
                     row.pair.already_exported = true;
                     row.selected = false;
                     row.status = RowStatus::Done(outcome);
-                    old_temp = row.output_preview_temp.take();
-                    row.output_preview_temp = preview_temp.clone();
-                }
-                if let Some(t) = preview_temp {
-                    self.temp_files.push(t);
-                }
-                if let Some(old) = old_temp {
-                    self.cleanup_temp_file(&old);
                 }
                 if self.selected_index == Some(idx) {
                     self.preview_source = PreviewSource::Output;
@@ -1779,6 +1842,164 @@ impl StudioApp {
             )
     }
 
+    fn render_fallback_preview(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = self.mode;
+        let split_pos = self.split_pos.clamp(0.0, 1.0);
+        let preview = self.fallback_preview.clone();
+        let preview_error = self.preview_error.clone();
+        let preview_loading = self.preview_loading;
+        let bounds_cell = self.viewport_bounds.clone();
+        let bounds = bounds_cell.get();
+        let stage_w = bounds.size.width.as_f32().max(0.0);
+        let stage_h = bounds.size.height.as_f32().max(0.0);
+        let split_x = stage_w * split_pos;
+
+        let content: AnyElement = if let Some(files) = preview {
+            match mode {
+                PreviewMode::Hdr => img(files.hdr_path)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                PreviewMode::Sdr => img(files.sdr_path)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                PreviewMode::GainMap => img(files.gainmap_path)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                PreviewMode::Split => div()
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        img(files.hdr_path)
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .w(px(stage_w))
+                            .h(px(stage_h))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .w(px(split_x))
+                            .h(px(stage_h))
+                            .overflow_hidden()
+                            .child(
+                                img(files.sdr_path)
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .w(px(stage_w))
+                                    .h(px(stage_h))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px((split_x - 1.0).max(0.0)))
+                            .top_0()
+                            .w(px(2.0))
+                            .h(px(stage_h))
+                            .bg(rgb(0xF3F4F6)),
+                    )
+                    .into_any_element(),
+            }
+        } else if let Some(err) = preview_error {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_8()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(COL_RED))
+                        .child(format!("预览生成失败：{err}")),
+                )
+                .into_any_element()
+        } else if preview_loading {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(COL_MUTED))
+                        .child("正在解码并生成预览…"),
+                )
+                .into_any_element()
+        } else {
+            div().size_full().into_any_element()
+        };
+
+        let probe_bounds = bounds_cell;
+        let probe = canvas(
+            move |bounds, window, _cx| {
+                if probe_bounds.get() != bounds {
+                    probe_bounds.set(bounds);
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .left_0()
+        .top_0()
+        .size_full();
+
+        div()
+            .size_full()
+            .p_2()
+            .child(
+                div()
+                    .id("fallback-preview-stage")
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(probe)
+                    .child(content)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            if this.mode == PreviewMode::Split && this.has_selection() {
+                                this.dragging_split = true;
+                                this.update_split_from_mouse(ev.position, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                        if this.dragging_split {
+                            if ev.dragging() {
+                                this.update_split_from_mouse(ev.position, cx);
+                            } else {
+                                this.dragging_split = false;
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                            if this.dragging_split {
+                                this.dragging_split = false;
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_center_pane(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let has_selection = self.has_selection();
         let selected_index = self.selected_index;
@@ -2041,88 +2262,7 @@ impl StudioApp {
                 .child(canvas_el)
                 .into_any_element()
         } else {
-            // Graceful GPUI image fallback when the scRGB child viewport is unavailable.
-            let fallback: AnyElement =
-                if let Some(idx) = selected_index.filter(|&i| i < self.rows.len()) {
-                    let row = &self.rows[idx];
-                    let sdr_path = row.pair.sdr.path.clone();
-                    let hdr_path = row.pair.hdr.path.clone();
-                    let is_jxl_source = !output_exists
-                        && row
-                            .pair
-                            .hdr
-                            .hdr_source_meta()
-                            .is_some_and(|m| m.container == ultrahdr_hdr_io::HdrContainer::Jxl);
-                    let out_path = row
-                        .output_preview_temp
-                        .clone()
-                        .unwrap_or_else(|| row.pair.output_path.clone());
-                    let gm_source = if output_exists {
-                        row.pair.output_path.clone()
-                    } else {
-                        row.pair.hdr.path.clone()
-                    };
-                    if mode == PreviewMode::GainMap {
-                        self.ensure_gainmap_preview(gm_source.clone(), cx);
-                    }
-                    match mode {
-                        PreviewMode::GainMap => {
-                            if let Some(cached) = self.preview_gm_cache.get(&gm_source) {
-                                img(cached.clone())
-                                    .w_full()
-                                    .h_full()
-                                    .object_fit(ObjectFit::Contain)
-                                    .into_any_element()
-                            } else if let Some(err) = self.preview_gm_errors.get(&gm_source) {
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(COL_RED))
-                                    .child(format!("GainMap 预览失败：{err}"))
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(COL_MUTED))
-                                    .child("正在提取 GainMap 预览…")
-                                    .into_any_element()
-                            }
-                        }
-                        PreviewMode::Sdr => img(sdr_path)
-                            .w_full()
-                            .h_full()
-                            .object_fit(ObjectFit::Contain)
-                            .into_any_element(),
-                        PreviewMode::Hdr => {
-                            let p = if output_exists {
-                                out_path
-                            } else if is_jxl_source {
-                                sdr_path
-                            } else {
-                                hdr_path
-                            };
-                            img(p)
-                                .w_full()
-                                .h_full()
-                                .object_fit(ObjectFit::Contain)
-                                .into_any_element()
-                        }
-                        PreviewMode::Split => img(sdr_path)
-                            .w_full()
-                            .h_full()
-                            .object_fit(ObjectFit::Contain)
-                            .into_any_element(),
-                    }
-                } else {
-                    div().into_any_element()
-                };
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_2()
-                .child(fallback)
-                .into_any_element()
+            self.render_fallback_preview(cx)
         };
 
         let info = self.display_info.get();
@@ -2136,7 +2276,9 @@ impl StudioApp {
         } else {
             match self.mode {
                 PreviewMode::Hdr => {
-                    if surface_is_hdr && info.hdr_enabled {
+                    if !has_viewport {
+                        "SDR 色调映射预览".to_string()
+                    } else if surface_is_hdr && info.hdr_enabled {
                         "scRGB 16-bit 浮点真 HDR".to_string()
                     } else {
                         "SDR 基准预览".to_string()
@@ -2236,6 +2378,12 @@ impl StudioApp {
         let cfg = self.config;
         let skip_existing = self.skip_existing;
         let has_custom_out = self.output_dir.is_some();
+        let settings_scroll = self.settings_scroll.clone();
+        let scroll_for_down = settings_scroll.clone();
+        let scroll_for_move = settings_scroll.clone();
+        let drag_for_down = self.settings_drag.clone();
+        let drag_for_move = self.settings_drag.clone();
+        let drag_for_up = self.settings_drag.clone();
 
         let presets_section = div()
             .flex()
@@ -2294,7 +2442,11 @@ impl StudioApp {
                         );
                     if !is_baking {
                         card = card.on_click(cx.listener(move |this, _, _, cx| {
+                            if this.settings_drag_was_moved() {
+                                return;
+                            }
                             this.config = preset.config;
+                            this.persist_session();
                             cx.notify();
                         }));
                     }
@@ -2319,7 +2471,11 @@ impl StudioApp {
                 cfg.scale == scale,
                 is_baking,
                 cx.listener(move |this, _, _, cx| {
+                    if this.settings_drag_was_moved() {
+                        return;
+                    }
                     this.config.scale = scale;
+                    this.persist_session();
                     cx.notify();
                 }),
             ));
@@ -2340,7 +2496,11 @@ impl StudioApp {
                 cfg.gainmap_quality == q,
                 is_baking,
                 cx.listener(move |this, _, _, cx| {
+                    if this.settings_drag_was_moved() {
+                        return;
+                    }
                     this.config.gainmap_quality = q;
+                    this.persist_session();
                     cx.notify();
                 }),
             ));
@@ -2376,7 +2536,11 @@ impl StudioApp {
                 active,
                 is_baking,
                 cx.listener(move |this, _, _, cx| {
+                    if this.settings_drag_was_moved() {
+                        return;
+                    }
                     this.config.target_peak_nits = peak_opt;
+                    this.persist_session();
                     cx.notify();
                 }),
             ));
@@ -2538,7 +2702,11 @@ impl StudioApp {
                         cfg.multichannel,
                         is_baking,
                         cx.listener(|this, _, _, cx| {
+                            if this.settings_drag_was_moved() {
+                                return;
+                            }
                             this.config.multichannel = !this.config.multichannel;
+                            this.persist_session();
                             cx.notify();
                         }),
                     )),
@@ -2572,6 +2740,9 @@ impl StudioApp {
                         skip_existing,
                         is_baking,
                         cx.listener(|this, _, _, cx| {
+                            if this.settings_drag_was_moved() {
+                                return;
+                            }
                             let next = !this.skip_existing;
                             this.set_skip_existing(next, cx);
                         }),
@@ -2600,16 +2771,22 @@ impl StudioApp {
                                     use_gpu_bake,
                                     is_baking,
                                     cx.listener(|this, _, _, cx| {
+                                        if this.settings_drag_was_moved() {
+                                            return;
+                                        }
                                         this.use_gpu_bake = !this.use_gpu_bake;
+                                        this.persist_session();
                                         cx.notify();
                                     }),
                                 )),
                         )
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(COL_MUTED))
-                                .child("默认 CPU Rayon 导出更快；HDR 预览始终使用 wgpu"),
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(COL_MUTED))
+                                        .child(
+                                            "默认 CPU Rayon 导出更快；HDR 视口可用时用 wgpu，macOS 使用 SDR 色调映射回退",
+                                        ),
                         ),
                 )
             })
@@ -2636,7 +2813,12 @@ impl StudioApp {
                                 "更改",
                                 BtnKind::Outline,
                                 is_baking,
-                                cx.listener(|this, _, _, cx| this.prompt_output_dir(cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    if this.settings_drag_was_moved() {
+                                        return;
+                                    }
+                                    this.prompt_output_dir(cx);
+                                }),
                             ))
                             .when(has_custom_out, |this| {
                                 this.child(action_button_with_icon(
@@ -2646,6 +2828,9 @@ impl StudioApp {
                                     BtnKind::Ghost,
                                     is_baking,
                                     cx.listener(|this, _, _, cx| {
+                                        if this.settings_drag_was_moved() {
+                                            return;
+                                        }
                                         this.set_output_dir(None, cx);
                                     }),
                                 ))
@@ -2814,6 +2999,56 @@ impl StudioApp {
                     .id("settings-scroll")
                     .size_full()
                     .overflow_y_scroll()
+                    .track_scroll(&settings_scroll)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, ev: &MouseDownEvent, _window, _cx| {
+                            let offset = scroll_for_down.offset();
+                            drag_for_down.set(Some(SettingsDrag {
+                                start_y: ev.position.y,
+                                start_x: ev.position.x,
+                                start_offset_x: offset.x,
+                                start_offset_y: offset.y,
+                                moved: false,
+                            }));
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |_this, ev: &MouseMoveEvent, _window, cx| {
+                        let Some(mut drag) = drag_for_move.get() else {
+                            return;
+                        };
+                        if !ev.dragging() {
+                            drag_for_move.set(None);
+                            if drag.moved {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let dx = ev.position.x - drag.start_x;
+                        let dy = ev.position.y - drag.start_y;
+                        if !drag.moved {
+                            if dx.as_f32().abs() < 4.0 && dy.as_f32().abs() < 4.0 {
+                                return;
+                            }
+                            drag.moved = true;
+                        }
+                        let max = scroll_for_move.max_offset();
+                        let next_x = (drag.start_offset_x + dx).clamp(-max.x, px(0.0));
+                        let next_y = (drag.start_offset_y + dy).clamp(-max.y, px(0.0));
+                        scroll_for_move.set_offset(point(next_x, next_y));
+                        drag_for_move.set(Some(drag));
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _ev: &MouseUpEvent, _window, cx| {
+                            if let Some(drag) = drag_for_up.take()
+                                && drag.moved
+                            {
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .flex()

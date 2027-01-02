@@ -14,6 +14,7 @@ fn main() {
     let gpu: Option<Arc<GpuContext>> = GpuContext::new().ok();
 
     gpui_kit::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);

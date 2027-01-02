@@ -5,8 +5,10 @@
 //! Windows HDR enabled, falling back to `Bgra8UnormSrgb` + `Srgb` otherwise.
 
 use std::fs;
+use std::io::BufWriter;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use rayon::prelude::*;
@@ -494,6 +496,286 @@ pub fn decode_preview_pair(sdr_path: &Path, uhdr_path: &Path) -> Result<DecodedP
     })
 }
 
+/// Temporary PNG files used by the GPUI fallback preview when no native HDR
+/// child viewport is available (notably on macOS).
+#[derive(Debug, Clone)]
+pub struct FallbackPreviewFiles {
+    pub sdr_path: std::path::PathBuf,
+    pub hdr_path: std::path::PathBuf,
+    pub gainmap_path: std::path::PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+static FALLBACK_PREVIEW_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn fallback_preview_path(tag: &str) -> std::path::PathBuf {
+    let serial = FALLBACK_PREVIEW_GEN.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "ultrahdr-fallback-preview-{}-{serial}-{tag}.png",
+        std::process::id()
+    ))
+}
+
+#[inline]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = i32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let out = match exp {
+        0 => {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = -14i32;
+                while m & 0x0400 == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x03ff;
+                sign | (((e + 127) as u32) << 23) | (m << 13)
+            }
+        }
+        0x1f => sign | 0x7f80_0000 | (mant << 13),
+        _ => sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13),
+    };
+    f32::from_bits(out)
+}
+
+#[inline]
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let c = c.max(0.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn srgb_u8(c: f32) -> u8 {
+    (linear_to_srgb_channel(c.clamp(0.0, 1.0)) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn transform_rgb(mat: &[f32; 9], rgb: [f32; 3]) -> [f32; 3] {
+    [
+        mat[0] * rgb[0] + mat[1] * rgb[1] + mat[2] * rgb[2],
+        mat[3] * rgb[0] + mat[4] * rgb[1] + mat[5] * rgb[2],
+        mat[6] * rgb[0] + mat[7] * rgb[1] + mat[8] * rgb[2],
+    ]
+}
+
+/// SDR-surface tone mapping matching `hdr_preview.wgsl`'s `shoulder()`.
+#[inline]
+fn shoulder(c: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let x = c.max(0.0);
+    if x <= KNEE {
+        x
+    } else {
+        KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp())
+    }
+}
+
+fn sample_gain_map_rgb(gm: &[u8], gw: usize, gh: usize, u: f32, v: f32) -> [f32; 3] {
+    if gw == 0 || gh == 0 || gm.len() < gw * gh * 4 {
+        return [0.0; 3];
+    }
+    let fx = (u * gw as f32 - 0.5).clamp(0.0, (gw - 1) as f32);
+    let fy = (v * gh as f32 - 0.5).clamp(0.0, (gh - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(gw - 1);
+    let y1 = (y0 + 1).min(gh - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let i00 = (y0 * gw + x0) * 4;
+    let i10 = (y0 * gw + x1) * 4;
+    let i01 = (y1 * gw + x0) * 4;
+    let i11 = (y1 * gw + x1) * 4;
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    let inv255 = 1.0 / 255.0;
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        out[c] = (gm[i00 + c] as f32 * w00
+            + gm[i10 + c] as f32 * w10
+            + gm[i01 + c] as f32 * w01
+            + gm[i11 + c] as f32 * w11)
+            * inv255;
+    }
+    out
+}
+
+/// Build an sRGB output buffer for the SDR preview.
+fn render_fallback_sdr(decoded: &DecodedPreview) -> Vec<u8> {
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    let lut = srgb_to_linear_lut();
+    let mat = gamut_matrix(decoded.sdr_gamut, ColorGamut::Srgb);
+    let mut out = vec![0u8; w * h * 4];
+    out.par_chunks_mut(w * 4)
+        .enumerate()
+        .for_each(|(y, row_out)| {
+            let src = &decoded.sdr_base[y * w * 4..(y + 1) * w * 4];
+            for x in 0..w {
+                let s = x * 4;
+                let lin = [
+                    lut[src[s] as usize],
+                    lut[src[s + 1] as usize],
+                    lut[src[s + 2] as usize],
+                ];
+                let mapped = transform_rgb(&mat, lin);
+                row_out[s] = srgb_u8(mapped[0]);
+                row_out[s + 1] = srgb_u8(mapped[1]);
+                row_out[s + 2] = srgb_u8(mapped[2]);
+                row_out[s + 3] = 255;
+            }
+        });
+    out
+}
+
+/// Reconstruct HDR linear RGB, convert it to the sRGB gamut and apply the same
+/// SDR-display shoulder curve as the native preview shader.
+fn render_fallback_hdr(decoded: &DecodedPreview) -> Vec<u8> {
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    let mat = gamut_matrix(decoded.hdr_gamut, ColorGamut::Srgb);
+    let mut out = vec![0u8; w * h * 4];
+    match &decoded.hdr_buffer {
+        PreviewHdrBuffer::DirectLinearRgba16F(pixels) => {
+            out.par_chunks_mut(w * 4)
+                .enumerate()
+                .for_each(|(y, row_out)| {
+                    let src = &pixels[y * w * 4..(y + 1) * w * 4];
+                    for x in 0..w {
+                        let s = x * 4;
+                        let lin = [
+                            f16_bits_to_f32(src[s]).max(0.0),
+                            f16_bits_to_f32(src[s + 1]).max(0.0),
+                            f16_bits_to_f32(src[s + 2]).max(0.0),
+                        ];
+                        let mapped = transform_rgb(&mat, lin);
+                        row_out[s] = srgb_u8(shoulder(mapped[0]));
+                        row_out[s + 1] = srgb_u8(shoulder(mapped[1]));
+                        row_out[s + 2] = srgb_u8(shoulder(mapped[2]));
+                        row_out[s + 3] = 255;
+                    }
+                });
+        }
+        PreviewHdrBuffer::GainMapBaseRgba8(base) => {
+            let gm = &decoded.gain_map;
+            let gw = decoded.gm_width as usize;
+            let gh = decoded.gm_height as usize;
+            let meta = decoded.metadata;
+            let inv_gamma = meta
+                .gamma
+                .map(|g| if g.abs() > 1e-12 { 1.0 / g } else { 1.0 });
+            let lut = srgb_to_linear_lut();
+            out.par_chunks_mut(w * 4)
+                .enumerate()
+                .for_each(|(y, row_out)| {
+                    let src = &base[y * w * 4..(y + 1) * w * 4];
+                    let v = (y as f32 + 0.5) / h as f32;
+                    for x in 0..w {
+                        let s = x * 4;
+                        let u = (x as f32 + 0.5) / w as f32;
+                        let base_lin = [
+                            lut[src[s] as usize],
+                            lut[src[s + 1] as usize],
+                            lut[src[s + 2] as usize],
+                        ];
+                        let gm_encoded = sample_gain_map_rgb(gm, gw, gh, u, v);
+                        let mut hdr_lin = [0.0f32; 3];
+                        for c in 0..3 {
+                            let g = gm_encoded[c].clamp(0.0, 1.0);
+                            let gm_lin = if (inv_gamma[c] - 1.0).abs() < 1e-6 {
+                                g
+                            } else {
+                                g.max(1e-7).powf(inv_gamma[c])
+                            };
+                            let log_boost = meta.gain_map_min[c] * (1.0 - gm_lin)
+                                + meta.gain_map_max[c] * gm_lin;
+                            hdr_lin[c] = ((base_lin[c] + meta.offset_sdr[c])
+                                * 2.0f32.powf(log_boost)
+                                - meta.offset_hdr[c])
+                                .max(0.0);
+                        }
+                        let mapped = transform_rgb(&mat, hdr_lin);
+                        row_out[s] = srgb_u8(shoulder(mapped[0]));
+                        row_out[s + 1] = srgb_u8(shoulder(mapped[1]));
+                        row_out[s + 2] = srgb_u8(shoulder(mapped[2]));
+                        row_out[s + 3] = 255;
+                    }
+                });
+        }
+    }
+    out
+}
+
+fn write_rgba_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
+    ensure!(
+        pixels.len() == width as usize * height as usize * 4,
+        "fallback preview buffer size mismatch"
+    );
+    let file = fs::File::create(path)
+        .with_context(|| format!("Failed to create fallback preview {}", path.display()))?;
+    let mut enc = png::Encoder::new(BufWriter::new(file), width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut writer = enc
+        .write_header()
+        .context("Failed to write fallback preview PNG header")?;
+    writer
+        .write_image_data(pixels)
+        .context("Failed to write fallback preview PNG pixels")?;
+    writer
+        .finish()
+        .context("Failed to finish fallback preview PNG")?;
+    Ok(())
+}
+
+/// Decode a preview pair for the non-viewport (GPUI image) fallback and write
+/// SDR, tone-mapped HDR and gain-map PNGs consumed by the UI.
+pub fn write_fallback_preview(decoded: &DecodedPreview) -> Result<FallbackPreviewFiles> {
+    let sdr = render_fallback_sdr(decoded);
+    let hdr = render_fallback_hdr(decoded);
+    ensure!(
+        decoded.gain_map.len() == decoded.gm_width as usize * decoded.gm_height as usize * 4,
+        "fallback gain map buffer size mismatch"
+    );
+    let gainmap = decoded.gain_map.clone();
+    let sdr_path = fallback_preview_path("sdr");
+    let hdr_path = fallback_preview_path("hdr");
+    let gainmap_path = fallback_preview_path("gainmap");
+    let result = (|| -> Result<()> {
+        write_rgba_png(&sdr_path, decoded.width, decoded.height, &sdr)?;
+        write_rgba_png(&hdr_path, decoded.width, decoded.height, &hdr)?;
+        write_rgba_png(&gainmap_path, decoded.gm_width, decoded.gm_height, &gainmap)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        for path in [&sdr_path, &hdr_path, &gainmap_path] {
+            let _ = fs::remove_file(path);
+        }
+        return Err(err);
+    }
+    Ok(FallbackPreviewFiles {
+        sdr_path,
+        hdr_path,
+        gainmap_path,
+        width: decoded.width,
+        height: decoded.height,
+    })
+}
+
 #[cfg(windows)]
 pub fn query_window_display_hdr(hwnd_raw: isize) -> DisplayHdrInfo {
     use std::ffi::c_void;
@@ -677,6 +959,7 @@ struct PreviewParams {
     mat_hdr1: [f32; 4],
     mat_hdr2: [f32; 4],
     flags: [u32; 4],
+    edr: [f32; 4],
 }
 
 #[cfg(windows)]
@@ -1328,6 +1611,7 @@ impl HdrViewport {
             mat_hdr1: [self.hdr_mat[3], self.hdr_mat[4], self.hdr_mat[5], 0.0],
             mat_hdr2: [self.hdr_mat[6], self.hdr_mat[7], self.hdr_mat[8], 0.0],
             flags: [u32::from(self.use_direct_hdr), 0, 0, 0],
+            edr: [0.0; 4],
         };
         self.gpu
             .queue
@@ -1445,7 +1729,7 @@ pub struct HdrViewport {
 #[cfg(not(windows))]
 impl HdrViewport {
     pub fn new(_gpu: Arc<GpuContext>, _parent_hwnd: isize) -> Result<Self> {
-        bail!("HDR viewport is only supported on Windows")
+        bail!("HDR viewport is not supported on this platform")
     }
 
     pub fn set_visible(&mut self, _visible: bool) {}
@@ -1523,7 +1807,7 @@ mod tests {
         assert_eq!(preview.hdr_gamut, ColorGamut::Bt2020);
         assert_eq!(preview.sdr_base.len(), (w * h * 4) as usize);
         assert_eq!(preview.gain_map.len(), (w * h * 4) as usize);
-        match preview.hdr_buffer {
+        match &preview.hdr_buffer {
             PreviewHdrBuffer::DirectLinearRgba16F(buf) => {
                 assert_eq!(buf.len(), (w * h * 4) as usize);
                 // Top pixel is ~6.0 (> 1.0 half-float 0x3C00)
@@ -1534,6 +1818,30 @@ mod tests {
             }
         }
         assert!(preview.metadata.gain_map_max[0] > 3.0);
+
+        let fallback_sdr = render_fallback_sdr(&preview);
+        assert!((fallback_sdr[0] as i32 - 128).abs() <= 4);
+        let fallback_hdr = render_fallback_hdr(&preview);
+        let top_luma = fallback_hdr[0] as i32;
+        let bottom_luma = fallback_hdr[((h / 2) * w * 4) as usize] as i32;
+        assert!(
+            top_luma > bottom_luma + 20,
+            "tone-mapped HDR preview should separate the bright and dark halves ({top_luma} vs {bottom_luma})"
+        );
+
+        let fallback = write_fallback_preview(&preview).expect("write fallback preview PNGs");
+        assert_eq!(fallback.width, w);
+        assert_eq!(fallback.height, h);
+        for path in [
+            &fallback.sdr_path,
+            &fallback.hdr_path,
+            &fallback.gainmap_path,
+        ] {
+            let bytes = fs::read(path).expect("read fallback PNG");
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            assert!(bytes.len() > 64);
+            let _ = fs::remove_file(path);
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
