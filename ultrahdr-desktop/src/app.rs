@@ -20,9 +20,11 @@ use raw_window_handle::RawWindowHandle;
 
 use crate::baker::{BakeConfig, BakeOutcome, bake_pair_with_gpu};
 use crate::gpu::GpuContext;
+#[cfg(windows)]
+use crate::hdr_viewport::query_window_display_hdr;
 use crate::hdr_viewport::{
     DecodedPreview, DisplayHdrInfo, FallbackPreviewFiles, HdrViewport, PreviewMode,
-    decode_preview_pair, query_window_display_hdr, write_fallback_preview,
+    decode_preview_pair, write_fallback_preview,
 };
 use crate::scanner::{DetectedPair, ScanReport, compute_output_path, scan_inputs};
 
@@ -467,11 +469,6 @@ fn window_raw_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
-#[cfg(not(windows))]
-fn window_raw_hwnd(_window: &Window) -> Option<isize> {
-    None
-}
-
 fn state_file_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -651,9 +648,6 @@ fn apply_window_icon(parent_hwnd: isize) {
     }
 }
 
-#[cfg(not(windows))]
-fn apply_window_icon(_parent_hwnd: isize) {}
-
 impl StudioApp {
     pub fn new(
         initial_paths: Vec<PathBuf>,
@@ -674,10 +668,12 @@ impl StudioApp {
             hdr_enabled: false,
             bits_per_channel: 8,
             sdr_white_nits: 80.0,
+            edr_headroom: None,
         };
         let viewport: ViewportSlot = Rc::new(RefCell::new(None));
         // Optional escape hatch for testing/forcing the portable SDR fallback.
         let force_sdr_fallback = std::env::var_os("ULTRAHDR_FORCE_SDR_FALLBACK").is_some();
+        #[cfg(windows)]
         if !force_sdr_fallback && let Some(parent) = window_raw_hwnd(window) {
             apply_window_icon(parent);
             initial_display = query_window_display_hdr(parent);
@@ -685,6 +681,18 @@ impl StudioApp {
                 && let Ok(vp) = HdrViewport::new(g, parent)
             {
                 *viewport.borrow_mut() = Some(vp);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if !force_sdr_fallback && let Some(g) = gpu.clone() {
+            match HdrViewport::new(g, window, cx) {
+                Ok(vp) => {
+                    initial_display = vp.display_info();
+                    *viewport.borrow_mut() = Some(vp);
+                }
+                Err(err) => {
+                    eprintln!("macOS EDR viewport unavailable: {err:#}");
+                }
             }
         }
 
@@ -731,6 +739,35 @@ impl StudioApp {
             status_banner: "将导出的文件夹或 JPEG / PNG / JXL 拖入窗口开始工作。".into(),
             temp_files: Vec::new(),
         };
+
+        #[cfg(target_os = "macos")]
+        if app.viewport.borrow().is_some() {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let keep_going = this.update(cx, |app, cx| {
+                        let info = {
+                            let mut slot = app.viewport.borrow_mut();
+                            let Some(vp) = slot.as_mut() else {
+                                return false;
+                            };
+                            vp.refresh_display_info()
+                        };
+                        if info != app.display_info.get() {
+                            app.display_info.set(info);
+                            cx.notify();
+                        }
+                        true
+                    });
+                    if !matches!(keep_going, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         if !initial_paths.is_empty() {
             app.add_inputs(initial_paths, cx);
@@ -1421,8 +1458,20 @@ impl StudioApp {
         let gpu_label = self.gpu_label.clone();
 
         let engine_badge = icon_badge(LucideIcon::Cpu, gpu_label, rgb(0x93C5FD), rgb(0x172033));
-        let display_badge = if info.hdr_enabled {
-            icon_badge(
+        let display_badge = match info.edr_headroom {
+            Some(headroom) if headroom > 1.001 => icon_badge(
+                LucideIcon::Sun,
+                format!("HDR EDR {:.2}×", headroom),
+                rgb(COL_AMBER),
+                rgb(0x2B200B),
+            ),
+            Some(_) => icon_badge(
+                LucideIcon::Sun,
+                "EDR 无余量 (1.00×)",
+                rgb(COL_MUTED),
+                rgb(COL_CARD),
+            ),
+            None if info.hdr_enabled => icon_badge(
                 LucideIcon::Sun,
                 format!(
                     "HDR {}-bit 实景 · 白点 {:.0} nit",
@@ -1430,9 +1479,8 @@ impl StudioApp {
                 ),
                 rgb(COL_AMBER),
                 rgb(0x2B200B),
-            )
-        } else {
-            icon_badge(LucideIcon::Sun, "SDR 显示器", rgb(COL_MUTED), rgb(COL_CARD))
+            ),
+            None => icon_badge(LucideIcon::Sun, "SDR 显示器", rgb(COL_MUTED), rgb(COL_CARD)),
         };
 
         let has_roots = !self.input_roots.is_empty();
@@ -2224,7 +2272,7 @@ impl StudioApp {
             )
             .size_full();
 
-            div()
+            let mut viewport_el = div()
                 .id("darkroom-viewport")
                 .size_full()
                 .relative()
@@ -2258,9 +2306,41 @@ impl StudioApp {
                             cx.notify();
                         }
                     }),
-                )
-                .child(canvas_el)
-                .into_any_element()
+                );
+            #[cfg(target_os = "macos")]
+            {
+                let native_view = self.viewport.borrow().as_ref().map(|vp| vp.native_view());
+                if let Some(native_view) = native_view {
+                    viewport_el = viewport_el
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .size_full()
+                                .child(native_view),
+                        )
+                        .child(canvas_el.absolute().left_0().top_0().size_full())
+                        // NativeView blocks mouse input behind it; this
+                        // transparent GPUI layer keeps split dragging on GPUI.
+                        .child(
+                            div()
+                                .id("darkroom-viewport-input")
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .size_full()
+                                .occlude(),
+                        );
+                } else {
+                    viewport_el = viewport_el.child(canvas_el);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                viewport_el = viewport_el.child(canvas_el);
+            }
+            viewport_el.into_any_element()
         } else {
             self.render_fallback_preview(cx)
         };
@@ -2278,8 +2358,15 @@ impl StudioApp {
                 PreviewMode::Hdr => {
                     if !has_viewport {
                         "SDR 色调映射预览".to_string()
-                    } else if surface_is_hdr && info.hdr_enabled {
-                        "scRGB 16-bit 浮点真 HDR".to_string()
+                    } else if surface_is_hdr {
+                        match info.edr_headroom {
+                            Some(headroom) if headroom > 1.001 => {
+                                format!("EDR 16-bit 浮点真 HDR · {:.2}× 余量", headroom)
+                            }
+                            Some(_) => "EDR 无余量 · SDR 映射预览".to_string(),
+                            None if info.hdr_enabled => "scRGB 16-bit 浮点真 HDR".to_string(),
+                            None => "SDR 基准预览".to_string(),
+                        }
                     } else {
                         "SDR 基准预览".to_string()
                     }
